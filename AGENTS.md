@@ -1,0 +1,145 @@
+# 项目工作约定
+
+## 执行边界
+
+- 本目录是 VETTA 项目，当前本地机器只有 **2 张 NVIDIA H20（每卡 96GB）**，用于代码、配置和短流程调试。
+- **正式单节点 8 卡、双节点共 16 卡训练由用户自行提交和运行。** 未收到用户明确要求时，agent 不在本地启动完整训练、完整评测或长时间 GPU 作业；优先使用配置预览、单元测试和 CPU 环境检查。
+- 训练 `.sh` 的默认行为必须是直接启动训练；不要为了本地只有两卡，就把默认改成 `config`、`smoke` 或要求额外的启动开关。本地调试时显式选择调试模式。
+- 保留现有 `verl` Python 环境中的核心包版本。不要因参考依赖版本不同就自动升级/降级 Torch、Transformers、vLLM、Ray；安装缺包或调整环境时遵循当前会话中的用户授权。
+- 不下载新的 LLM 模型；默认复用下面的本地权重。没有用户要求时不改变算法、数据分割、评测任务索引或训练预算。
+
+## 模型、数据与输出路径
+
+默认模型在 `scripts/train/base.sh` 统一定义，可由环境变量覆盖：
+
+```bash
+MODEL_HOME=${MODEL_HOME:-"/nfs/dataset-ofs-prediction/rl_lab/liushiqi/llm/huggingface/models"}
+STUDENT_MODEL=${STUDENT_MODEL:-"${MODEL_HOME}/Qwen/Qwen3-1___7B"}
+```
+
+当前默认模型为 Qwen3-1.7B（目录名称含三个下划线：`Qwen3-1___7B`），28 层、hidden size 2048。Qwen3 默认关闭 thinking。PPO/PPO*/Turn-PPO 的完整 critic 深度从实际模型 `config.json` 读取；VETTA 默认是 2 层共享双头 critic。
+
+数据根目录：
+
+```text
+/nfs/dataset-ofs-nmgvoyagermodel-prediction/rl_lab/liushiqi/llm/dataset/vetta/
+├── alfworld/                 # 完整环境资产；ALFWORLD_DATA 指向这里
+├── alfworld-smoke/           # 仅调试用的 8 个训练任务视图，正式训练不要使用
+├── webshop/data/             # 商品、属性、人工指令 JSON
+├── runtime/java11/           # WebShop 专用 JDK 11，不修改 verl Python 环境
+└── manifests/
+    ├── alfworld/             # train.parquet、monitor.parquet、test.parquet
+    └── webshop/              # train.parquet、monitor.parquet、test.parquet
+```
+
+- ALFWorld 有效任务：train 3553、Seen 140、Unseen 134、valid_train 200；当前正式评测入口使用 **Seen140**。
+- WebShop 使用 **1000 商品版本**，当前正式评测入口使用 **Fixed500 任务索引**；1000 商品与 500 评测任务是不同数量。
+- Parquet 保存模拟器槽位/任务索引，实际目标和观察由环境生成；不要将这些清单当作独立的问答或 SFT 语料。
+- WebShop 的三份 JSON 已软链接到仓库 `agent_system/environments/env_package/webshop/webshop/data/`，实际数据保留在上述数据根目录。JDK 11 位于 `runtime/java11`，spaCy `en_core_web_sm` 为 3.8.0，Pyserini 使用的缺包 `faiss-cpu` 为 1.10.0；Lucene indexes 已按 1000 商品生成。启动器会自动设置 JDK 路径，`verl` 中已有包版本未改。WebShop CPU reset/search 检查已通过。
+- 不把大数据和模型搬进 Git 仓库。
+
+输出在仓库内分开保存，`PROJECT_NAME` 默认 `vetta_local`，`EXP_NAME` 默认由数据集、方法和模型名组成，`RUN_ID` 默认当前时间：
+
+| 内容 | 路径 |
+| --- | --- |
+| Checkpoint | `ckpts/$PROJECT_NAME/$EXP_NAME/$RUN_ID/` |
+| TensorBoard event | `tensorboard_log/$PROJECT_NAME/$EXP_NAME/$RUN_ID/` |
+| Console、resolved config、验证记录 | `vetta-work/runs/$PROJECT_NAME/$EXP_NAME/$RUN_ID/` |
+
+`vetta-work/`、`tensorboard_log/`、`ckpts/` 已加入 Git 忽略规则。可复用的启动代码应放在 `scripts/train/`，不要只放在被忽略的工作目录中。TensorBoard 与 checkpoint 必须使用独立目录树。
+
+## 关键训练命令
+
+从仓库根目录直接执行任意一个脚本即可训练，**不需要额外参数或 `MODE=train`**：
+
+```bash
+./scripts/train/vetta.sh
+./scripts/train/ppo.sh
+./scripts/train/ppo_star.sh
+./scripts/train/turn_ppo.sh
+./scripts/train/gigpo.sh
+```
+
+上面的命令是备选入口，不要把五个方法同时启动在同一组 GPU 上。默认使用 ALFWorld、本地 Qwen3-1.7B、150 次更新，每 5 步验证/保存。切换 WebShop 只需要选择数据集：
+
+```bash
+DATASET=webshop ./scripts/train/vetta.sh
+```
+
+`base.sh` 维护公共路径、logger、通信和资源设置；方法脚本用 `METHOD` 与 `METHOD_OVERRIDES` 声明差异。新增或修改方法时在这个公共基础上覆盖，不复制整份公共脚本。命令末尾的 `--set KEY=VALUE` 可用于可选覆盖，不是启动训练的必需参数。
+
+### 用户的正式 8 卡 / 2 节点 16 卡作业
+
+- 单节点 8 卡：在用户分配的 8 卡节点运行同一条 `./scripts/train/<method>.sh`；脚本自动读取可见 GPU，不要把卡数写死为本地两卡。
+- 双节点共 16 卡：在两台各有 8 卡的节点运行相同的方法脚本。调度平台提供 `DISTRIBUTED_NODE_COUNT=2`、`DISTRIBUTED_NODE_RANK=0/1`、`DISTRIBUTED_MASTER_HOSTS` 和 `LUBAN_AVAILBLE_PORT_0`。脚本自动解析节点/主节点地址；rank 0 启动训练，rank 1 加入 Ray 集群。
+- 如果调度平台没有提供这些变量，手工部署需要设置可互通的 `MASTER_ADDR`、相同 `MASTER_PORT`、`NNODES=2`、各自 `NODE_RANK=0/1`。这是集群连接信息，不能从本地两卡机器猜测。
+- 两个节点应使用相同代码、模型/数据路径和实验设置；建议统一 `RUN_ID`。每节点 8 卡时，`CUDA_VISIBLE_DEVICES` 应包含该节点的 8 张卡。
+- 当前公共参数默认 `NCCL_P2P_DISABLE=1`、`NCCL_CUMEM_ENABLE=0`、`VLLM_ATTENTION_BACKEND=FLASH_ATTN`，均允许用户覆盖。保留 baseline 中的 timeout、heartbeat、blocking-wait 参数；指定通信网卡时设置 `NCCL_SOCKET_IFNAME` 等环境变量。
+- 不运行全局 `ray stop` 或结束其他实验的进程；启动代码只清理本次创建的 Ray node。`RAY_ADDRESS` 可连接用户准备好的已有集群。
+
+## 关键评测命令
+
+完整评测由用户在正式资源上执行，必须指向真实、完整的训练 checkpoint。默认配方最终训练到 step150，使用 decoding seeds **123、456、789**，ALFWorld Seen140 / WebShop Fixed500。
+
+以下示例评测 ALFWorld VETTA；把 `TRAIN_RUN_ID` 替换成实际训练目录名。其他方法替换 `EXP_NAME` 和方法脚本；WebShop 同时设置 `DATASET=webshop`。
+
+```bash
+TRAIN_RUN_ID=实际训练RUN_ID
+export PROJECT_NAME=vetta_local
+export EXP_NAME=alfworld-vetta-Qwen3-1___7B
+export CKPTS_DIR="$PWD/ckpts/$PROJECT_NAME/$EXP_NAME/$TRAIN_RUN_ID"
+
+test "$(cat "$CKPTS_DIR/latest_checkpointed_iteration.txt")" = 150
+for seed in 123 456 789; do
+  MODE=eval RESUME="$CKPTS_DIR/latest" DECODE_SEED="$seed" \
+    RUN_ID="eval-$TRAIN_RUN_ID-seed$seed" ./scripts/train/vetta.sh || break
+done
+
+EVAL_ROOT="$PWD/vetta-work/runs/$PROJECT_NAME/$EXP_NAME"
+python scripts/summarize_eval.py \
+  "$EVAL_ROOT/eval-$TRAIN_RUN_ID-seed123" \
+  "$EVAL_ROOT/eval-$TRAIN_RUN_ID-seed456" \
+  "$EVAL_ROOT/eval-$TRAIN_RUN_ID-seed789"
+```
+
+`summarize_eval.py` 只汇总同一个 step150 checkpoint、相同模型/任务清单和三个指定 seeds 的完整评测；自定义训练步数不应误标为这个端点评测协议。评测日志与 TensorBoard 采用新的 `RUN_ID`，checkpoint 路径复用原训练目录。
+
+## 本地两卡调试与检查
+
+优先使用不启动 Ray/训练的配置预览：
+
+```bash
+MODE=config ./scripts/train/vetta.sh
+MODE=config ./scripts/train/gigpo.sh
+MODE=config DATASET=webshop ./scripts/train/turn_ppo.sh
+python -m pytest -q tests/release
+```
+
+CPU 环境检查：
+
+```bash
+ALFWORLD_DATA=/nfs/dataset-ofs-nmgvoyagermodel-prediction/rl_lab/liushiqi/llm/dataset/vetta/alfworld \
+  CUDA_VISIBLE_DEVICES='' python scripts/check_envs.py alfworld
+CUDA_VISIBLE_DEVICES='' python scripts/check_envs.py webshop
+```
+
+WebShop 检查会自动发现 `DATA_ROOT/runtime/java11` 下的本地 JDK；训练启动器也会自动设置并传给 Ray worker。
+
+只有用户要求 GPU 短流程时，才运行 `MODE=smoke ./scripts/train/<method>.sh`。它是两次更新、短 horizon 的调试流程，不代表完整训练或基准成功率。
+
+查看日志与曲线：
+
+```bash
+tail -f vetta-work/runs/<项目>/<实验>/<运行>/console.log
+tensorboard --logdir ./tensorboard_log
+```
+
+## 已知环境状态
+
+- 现有 `verl` 环境核心依赖已安装，已有包版本保持不变。使用本地模型和数据，不重新安装 editable verl 到其他源码目录；启动器通过 `PYTHONPATH` 优先加载当前仓库。
+- ALFWorld reset/look、Qwen3 critic CPU 前后向检查通过；之前 4B VETTA 流程走到首轮更新后的 checkpoint 保存。
+- 此前 4B checkpoint 保存触发了容器 **72GiB RAM 上限**下的 OOM；宿主机 `free -h` 不代表容器内存配额。不能把这个失败归因于缺包，也不能声称默认 1.7B 或 8/16 卡完整保存已经实测通过。
+- WebShop 1000 商品环境的 CPU reset/search 检查已通过，当前可用 goal 数 6910；另用 Pyserini 对 Lucene `indexes` 做了 `shirt` 查询并返回结果。当前只验证了单环境 reset 和一次 `search[shirt]`，没有运行完整训练或 500 任务端点评测。`python -m pip check` 仍报告 OpenCV/NumPy、Outlines、antlr 等既有环境冲突；这次 WebShop 检查未依赖这些冲突项。
+- 之前通过了配置/回归测试和 TensorBoard event 写入/读回检查；不等于多节点通信和完整训练/评测验收。报告时区分已验证项与待验证项。
+
+更多入口说明见 `scripts/train/README.md`；本地历史诊断保存在被忽略的 `vetta-work/`。

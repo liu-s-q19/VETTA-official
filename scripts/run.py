@@ -15,14 +15,21 @@ ROOT = Path(__file__).resolve().parents[1]
 def validate_args(args):
     if args.gpus not in (2, 4, 8):
         raise ValueError("Supported GPU counts are 2, 4, and 8 (rollout TP=2)")
+    if args.nnodes <= 0:
+        raise ValueError("--nnodes must be positive")
     mini = 256 if args.dataset == "alfworld" else 64
+    world_size = args.gpus * args.nnodes
     for micro in (args.actor_micro, args.critic_micro):
-        if micro <= 0 or (mini // args.gpus) % micro:
+        if micro <= 0 or mini % world_size or (mini // world_size) % micro:
             raise ValueError("Micro-batch must divide the per-GPU mini-batch")
     if args.steps is not None and args.steps <= 0:
         raise ValueError("--steps must be positive")
     if args.val_batch is not None and args.val_batch <= 0:
         raise ValueError("--val-batch must be positive")
+    if args.tensorboard_dir is not None:
+        tb, ckpt = args.tensorboard_dir.resolve(), args.checkpoints.resolve()
+        if tb == ckpt or tb.is_relative_to(ckpt) or ckpt.is_relative_to(tb):
+            raise ValueError("TensorBoard and checkpoints must use separate directory trees")
     if args.mode == "eval" and args.val_batch is not None:
         expected = 140 if args.dataset == "alfworld" else 100
         if args.val_batch != expected:
@@ -47,13 +54,18 @@ def build_config(args):
     config.trainer.validation_metrics_path = str(args.output.resolve() / "validation.jsonl")
     config.trainer.default_local_dir = str(args.checkpoints.resolve())
     config.trainer.n_gpus_per_node = args.gpus
+    config.trainer.nnodes = args.nnodes
     config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu = args.actor_micro
     config.critic.ppo_micro_batch_size_per_gpu = args.critic_micro
     config.critic.forward_micro_batch_size_per_gpu = args.critic_micro
     if args.method != "vetta":
         config.critic.model.num_value_heads = 1
-        config.critic.model.override_config.num_hidden_layers = 28
-        if args.method == "ppo_star":
+        model_config_path = args.model / "config.json"
+        model_config = json.loads(model_config_path.read_text()) if model_config_path.is_file() else {}
+        config.critic.model.override_config.num_hidden_layers = model_config.get("num_hidden_layers", 28)
+        if args.method == "ppo":
+            config.algorithm.adv_estimator = "gae"
+        elif args.method == "ppo_star":
             config.algorithm.adv_estimator = "sao_skip_observation"
         elif args.method == "turn_ppo":
             config.algorithm.adv_estimator = "turn_ppo"
@@ -65,11 +77,13 @@ def build_config(args):
             config.data.train_batch_size = 16
             config.env.rollout.n = 8
     if args.mode == "smoke":
-        config.data.train_batch_size = args.gpus
-        config.env.rollout.n = 1
-        config.data.val_batch_size = args.gpus
-        config.actor_rollout_ref.actor.ppo_mini_batch_size = args.gpus
-        config.critic.ppo_mini_batch_size = args.gpus
+        world_size = args.gpus * args.nnodes
+        # Keep multiple samples per task for critic-free group advantages.
+        config.env.rollout.n = 2 if args.method == "gigpo" else 1
+        config.data.train_batch_size = world_size
+        config.data.val_batch_size = world_size
+        config.actor_rollout_ref.actor.ppo_mini_batch_size = world_size
+        config.critic.ppo_mini_batch_size = world_size
         config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu = 1
         config.critic.ppo_micro_batch_size_per_gpu = 1
         config.critic.forward_micro_batch_size_per_gpu = 1
@@ -99,6 +113,7 @@ def build_config(args):
         # A fixed trained Actor needs no Critic for inference. Avoid loading or
         # allocating a new Critic whose RNG could contaminate the comparison.
         config.algorithm.adv_estimator = "gigpo"
+        config.actor_rollout_ref.actor.policy_loss.loss_mode = "vanilla"
         config.env.rollout.n = 1
         config.trainer.val_only = True
         config.trainer.val_before_train = True
@@ -111,7 +126,64 @@ def build_config(args):
     if args.val_batch is not None:
         config.data.val_batch_size = args.val_batch
     config.ray_init._temp_dir = str(args.ray_dir.resolve())
+    if args.ray_address:
+        # Resource/startup arguments are invalid when connecting to an existing cluster.
+        config.ray_init = OmegaConf.create({"address": args.ray_address})
+    if args.local_profile:
+        config.data.apply_chat_template_kwargs = {"enable_thinking": False}
+    if args.tensorboard_dir is not None:
+        config.trainer.logger = ["console", "tensorboard"]
+    if args.project is not None:
+        config.trainer.project_name = args.project
+    if args.overrides:
+        config = OmegaConf.merge(config, OmegaConf.from_dotlist(args.overrides))
+    # Pass driver settings explicitly to Ray tasks, including on other nodes.
+    if "runtime_env" not in config.ray_init:
+        config.ray_init.runtime_env = {}
+    if "env_vars" not in config.ray_init.runtime_env:
+        config.ray_init.runtime_env.env_vars = {}
+    env_vars = config.ray_init.runtime_env.env_vars
+    if args.tensorboard_dir is not None:
+        env_vars["TENSORBOARD_DIR"] = str(args.tensorboard_dir.resolve())
+    env_vars["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    for name, value in os.environ.items():
+        if name.startswith(("NCCL_", "TORCH_NCCL_", "VLLM_")) or name in (
+            "ALFWORLD_DATA", "JAVA_HOME", "JAVA_LD_LIBRARY_PATH", "TORCH_DISTRIBUTED_DEBUG",
+            "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+        ):
+            env_vars[name] = value
+    validate_resolved_config(config)
     return config
+
+
+def validate_resolved_config(config):
+    """Check the effective settings after method and user overrides."""
+    world_size = config.trainer.n_gpus_per_node * config.trainer.nnodes
+    if world_size <= 0:
+        raise ValueError("Total GPU count must be positive")
+    tp = config.actor_rollout_ref.rollout.tensor_model_parallel_size
+    if tp <= 0 or world_size % tp:
+        raise ValueError("Rollout tensor parallel size must divide the total GPU count")
+    n = config.env.rollout.n
+    if n <= 0 or min(config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu, config.critic.ppo_micro_batch_size_per_gpu) <= 0:
+        raise ValueError("Rollout and micro-batch counts must be positive")
+    sampling_n = config.actor_rollout_ref.rollout.n
+    per_gpu_mini = config.actor_rollout_ref.actor.ppo_mini_batch_size * sampling_n
+    if per_gpu_mini % world_size:
+        raise ValueError("Actor mini-batch times rollouts must divide evenly across GPUs")
+    per_gpu_mini //= world_size
+    if per_gpu_mini % config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu:
+        raise ValueError("Actor micro-batch must divide the effective per-GPU mini-batch")
+    critic_mini = config.critic.ppo_mini_batch_size * sampling_n
+    if critic_mini % world_size or (critic_mini // world_size) % config.critic.ppo_micro_batch_size_per_gpu:
+        raise ValueError("Critic micro-batch must divide the effective per-GPU mini-batch")
+    if config.algorithm.adv_estimator == "gigpo" and not config.trainer.val_only and n < 2:
+        raise ValueError("GiGPO training needs at least two rollouts per task")
+    if not config.trainer.val_only and config.data.train_batch_size * n % world_size:
+        raise ValueError("Training trajectories (tasks times environment rollouts) must divide evenly across GPUs")
+    turn = config.algorithm.adv_estimator == "turn_ppo"
+    if turn != (config.actor_rollout_ref.actor.policy_loss.loss_mode == "turn_ppo"):
+        raise ValueError("Turn-PPO requires the matching advantage estimator and policy loss")
 
 
 def validate_inputs(args, config):
@@ -121,8 +193,11 @@ def validate_inputs(args, config):
         if not required.is_file():
             raise FileNotFoundError(required)
     model_config = json.loads((args.model / "config.json").read_text())
-    if (model_config.get("model_type") != "qwen2" or model_config.get("num_hidden_layers") != 28
-            or model_config.get("hidden_size") != 1536):
+    if args.local_profile:
+        if model_config.get("model_type") not in ("qwen2", "qwen3") or not model_config.get("num_hidden_layers"):
+            raise ValueError("Local profiles support text Qwen2/Qwen3 models with a valid layer count")
+    elif (model_config.get("model_type") != "qwen2" or model_config.get("num_hidden_layers") != 28
+          or model_config.get("hidden_size") != 1536):
         raise ValueError("These release profiles target Qwen2.5-1.5B-Instruct (28 text layers)")
     if args.mode == "eval":
         key = "game_index" if args.dataset == "alfworld" else "goal_index"
@@ -154,13 +229,19 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("dataset", choices=["alfworld", "webshop"])
     p.add_argument("mode", choices=["config", "smoke", "train", "eval"])
-    p.add_argument("--method", choices=["vetta", "ppo_star", "turn_ppo", "gigpo"], default="vetta")
+    p.add_argument("--method", choices=["vetta", "ppo", "ppo_star", "turn_ppo", "gigpo"], default="vetta")
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--checkpoints", type=Path, required=True)
     p.add_argument("--name", default="vetta-release")
     p.add_argument("--gpus", type=int, default=8)
+    p.add_argument("--nnodes", type=int, default=1)
+    p.add_argument("--local-profile", action="store_true", help="Allow local text Qwen2/Qwen3 models")
+    p.add_argument("--tensorboard-dir", type=Path)
+    p.add_argument("--project")
+    p.add_argument("--ray-address")
+    p.add_argument("--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE")
     p.add_argument("--actor-micro", type=int, default=8)
     p.add_argument("--critic-micro", type=int, default=8)
     p.add_argument("--steps", type=int)
@@ -191,7 +272,14 @@ def main():
         raise RuntimeError("GPU processes exist; do not overlap this job with other workloads")
     args.output.mkdir(parents=True, exist_ok=True)
     args.checkpoints.mkdir(parents=True, exist_ok=True)
-    args.ray_dir.mkdir(parents=True, exist_ok=True)
+    if not args.ray_address:
+        args.ray_dir.mkdir(parents=True, exist_ok=True)
+    if args.tensorboard_dir:
+        tb = args.tensorboard_dir.resolve()
+        ckpt = args.checkpoints.resolve()
+        if tb == ckpt or tb.is_relative_to(ckpt) or ckpt.is_relative_to(tb):
+            raise ValueError("TensorBoard and checkpoints must use separate directory trees")
+        args.tensorboard_dir.mkdir(parents=True, exist_ok=True)
     path = args.output.resolve() / "resolved.yaml"
     OmegaConf.save(config, path, resolve=True)
     (args.output / "launch.json").write_text(json.dumps(vars(args), default=str, indent=2) + "\n")
@@ -208,7 +296,7 @@ def main():
     (args.output / "inputs.json").write_text(json.dumps(inputs, indent=2) + "\n")
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
-    env.setdefault("VLLM_ATTENTION_BACKEND", "XFORMERS")
+    env.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN" if args.local_profile else "XFORMERS")
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
     env["VERL_ALLOW_MODEL_ONLY_CHECKPOINT"] = "1" if args.mode == "eval" else "0"
     for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):

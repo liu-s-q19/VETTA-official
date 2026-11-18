@@ -94,6 +94,11 @@ and validation results from `$RUN/validation.jsonl`.
 
 ## Training Profiles
 
+For local Qwen3 experiments, use the shared [base launcher and method scripts](scripts/train/README.md).
+They default to the existing `Qwen/Qwen3-1___7B` model, support platform node settings,
+and save TensorBoard, checkpoints, and run records in separate directories.
+Preview a configuration without starting training with `MODE=config bash scripts/train/vetta.sh`.
+
 The ready-to-run profiles use Qwen2.5-1.5B-Instruct and a shared 2-block,
 dual-head critic. All retained critic components are trainable.
 
