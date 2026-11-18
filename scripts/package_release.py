@@ -8,7 +8,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 EXCLUDED_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-                 "wandb", "outputs", "checkpoints", "hf_cache", "ray_results", ".venv"}
+                 "wandb", "outputs", "checkpoints", "hf_cache", "ray_results", ".venv",
+                 "vetta-work", "tensorboard_log", "ckpts"}
 EXCLUDED_PATTERNS = ("*.pyc", "*.bak*", "*.log", "*.pt", "*.ckpt", "*.safetensors", "*.parquet",
                      "*.wandb", ".DS_Store", ".env", ".env.*", "*.pem", "*.key")
 

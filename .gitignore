@@ -39,3 +39,8 @@ ray_results/
 build/
 dist/
 /agent_system/environments/env_package/webshop/webshop/web_agent_site/envs/chromedriver
+
+# Local experiment artifacts; reusable launchers live in scripts/train/.
+/vetta-work/
+/tensorboard_log/
+/ckpts/

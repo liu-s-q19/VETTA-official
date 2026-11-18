@@ -107,6 +107,9 @@ def test_archive_excludes_history_artifacts_and_is_deterministic(tmp_path):
     (root / "hidden.py.bak").write_text("private backup")
     (root / ".git").mkdir()
     (root / ".git" / "config").write_text("private remote")
+    for folder in ("vetta-work", "tensorboard_log", "ckpts"):
+        (root / folder).mkdir()
+        (root / folder / "private-run.json").write_text("local experiment metadata")
     first = packager.package(root, tmp_path / "first.zip")
     second = packager.package(root, tmp_path / "second.zip")
     assert first["sha256"] == second["sha256"]
