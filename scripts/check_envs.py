@@ -33,6 +33,17 @@ def alfworld_check():
 def webshop_check():
     from agent_system.environments.env_package.webshop.envs import WebshopWorker
 
+    if not os.environ.get("JAVA_HOME"):
+        data_root = Path(os.environ.get(
+            "DATA_ROOT",
+            "/nfs/dataset-ofs-nmgvoyagermodel-prediction/rl_lab/liushiqi/llm/dataset/vetta",
+        ))
+        local_jdk = data_root / "runtime/java11"
+        if (local_jdk / "bin/javac").is_file():
+            os.environ["JAVA_HOME"] = str(local_jdk)
+            os.environ.setdefault("JAVA_LD_LIBRARY_PATH", str(local_jdk / "lib/server"))
+            os.environ["PATH"] = str(local_jdk / "bin") + os.pathsep + os.environ.get("PATH", "")
+
     path = ROOT / "agent_system/environments/env_package/webshop/webshop/data"
     worker = WebshopWorker([1000], {"observation_mode": "text", "num_products": None, "human_goals": False,
                                    "file_path": str(path / "items_shuffle_1000.json"),
