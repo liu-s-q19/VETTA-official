@@ -81,12 +81,12 @@ trainer:
   nnodes: 1
   total_epochs: 150
   total_training_steps: 150
-  test_freq: 5
-  save_freq: 5
-  checkpoint_slot_mode: latest_only
+  test_freq: 10
+  save_freq: 10
+  checkpoint_slot_mode: best_latest
   mask_batch_padding: true
   resume_mode: disable
-  val_before_train: true
+  val_before_train: false
   logger: [console]
   project_name: vetta_official_validation
 ray_init:

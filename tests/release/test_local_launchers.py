@@ -33,7 +33,7 @@ def preview(tmp_path, method, dataset="alfworld", extra_env=None, overrides=()):
 @pytest.mark.parametrize("dataset", ["alfworld", "webshop"])
 @pytest.mark.parametrize("method,estimator,heads,layers", [
     ("vetta", "luna_unified", 2, 2), ("ppo", "gae", 1, 28),
-    ("ppo_star", "sao_skip_observation", 1, 28), ("turn_ppo", "turn_ppo", 1, 28),
+    ("token_ppo", "sao_skip_observation", 1, 28), ("turn_ppo", "turn_ppo", 1, 28),
     ("gigpo", "gigpo", 1, 28),
 ])
 def test_method_scripts_share_model_and_separate_outputs(tmp_path, dataset, method, estimator, heads, layers):
@@ -57,11 +57,23 @@ def test_full_critic_uses_overridden_model_depth_and_cli_wins(tmp_path):
     model = tmp_path / "qwen3-4b"
     model.mkdir()
     (model / "config.json").write_text('{"model_type":"qwen3","num_hidden_layers":36}')
-    config = preview(tmp_path, "ppo_star", extra_env={"STUDENT_MODEL": str(model), "GAMMA": "0.8"},
+    config = preview(tmp_path, "token_ppo", extra_env={"STUDENT_MODEL": str(model), "GAMMA": "0.8"},
                      overrides=("--set", "algorithm.gamma=0.7", "--set", "ray_init.num_cpus=4"))
     assert config.critic.model.override_config.num_hidden_layers == 36
     assert config.algorithm.gamma == 0.7
     assert config.ray_init.num_cpus == 4
+
+
+@pytest.mark.parametrize("launcher,train_backbone", [
+    ("token_ppo_shared", False), ("token_ppo_shared_grad", True),
+])
+def test_qwen25_token_shared_launchers_preview(tmp_path, launcher, train_backbone):
+    config = preview(tmp_path, f"qwen25_1_5b/{launcher}")
+    assert config.algorithm.adv_estimator == "sao_skip_observation"
+    assert config.actor_rollout_ref.actor.policy_loss.loss_mode == "vanilla"
+    assert config.actor_rollout_ref.shared_critic.train_backbone is train_backbone
+    assert config.trainer.total_training_steps == 250
+    assert config.data.apply_chat_template_kwargs.enable_thinking is False
 
 
 def test_multinode_preview_connects_without_local_startup_arguments(tmp_path):
@@ -87,7 +99,8 @@ def test_multinode_gigpo_counts_generated_trajectories(tmp_path):
 
     config = preview(tmp_path, "gigpo", extra_env={"NNODES": "4", "CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7", "GPUS_PER_NODE": "8"})
     assert config.data.train_batch_size == 16 and config.env.rollout.n == 8
-    trainer = SimpleNamespace(config=config, use_critic=False, use_turn_critic=False, use_reference_policy=True)
+    trainer = SimpleNamespace(config=config, use_critic=False, use_turn_critic=False,
+                              use_reference_policy=True, use_turn_cost=False, turn_cost_cfg={})
     RayPPOTrainer._validate_config(trainer)
 
 

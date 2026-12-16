@@ -34,6 +34,10 @@ def validate_args(args):
         expected = 140 if args.dataset == "alfworld" else 100
         if args.val_batch != expected:
             raise ValueError(f"Endpoint evaluation fixes --val-batch to {expected}")
+    if args.initial_model and args.mode != "eval":
+        raise ValueError("--initial-model is only valid with mode=eval")
+    if args.initial_model and args.resume is not None:
+        raise ValueError("--initial-model cannot be combined with --resume")
 
 
 def build_config(args):
@@ -58,28 +62,41 @@ def build_config(args):
     config.actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu = args.actor_micro
     config.critic.ppo_micro_batch_size_per_gpu = args.critic_micro
     config.critic.forward_micro_batch_size_per_gpu = args.critic_micro
-    if args.method != "vetta":
+    if args.method == "grpo":
+        config.algorithm.adv_estimator = "grpo"
+        config.data.train_batch_size = 16
+        config.env.rollout.n = 8
+    elif args.method != "vetta":
         config.critic.model.num_value_heads = 1
         model_config_path = args.model / "config.json"
         model_config = json.loads(model_config_path.read_text()) if model_config_path.is_file() else {}
         config.critic.model.override_config.num_hidden_layers = model_config.get("num_hidden_layers", 28)
         if args.method == "ppo":
             config.algorithm.adv_estimator = "gae"
-        elif args.method == "ppo_star":
+        elif args.method in {"token_ppo", "token_ppo_shared", "token_ppo_shared_grad"}:
             config.algorithm.adv_estimator = "sao_skip_observation"
-        elif args.method == "turn_ppo":
+        elif args.method in {"turn_ppo", "turn_ppo_shared", "turn_ppo_shared_grad", "turn_ppo_cost"}:
             config.algorithm.adv_estimator = "turn_ppo"
             config.algorithm.gamma = config.algorithm.lam = 0.95
             config.actor_rollout_ref.actor.policy_loss.loss_mode = "turn_ppo"
+            if args.method == "turn_ppo_cost":
+                config.algorithm.turn_cost.enabled = True
         elif args.method == "gigpo":
             config.algorithm.adv_estimator = "gigpo"
             config.algorithm.gamma = 0.95
             config.data.train_batch_size = 16
             config.env.rollout.n = 8
+        if args.method in {"token_ppo_shared", "token_ppo_shared_grad", "turn_ppo_shared", "turn_ppo_shared_grad"}:
+            config.algorithm.shared_actor_critic = True
+            config.critic.train_backbone = args.method.endswith("_shared_grad")
+            # The shared value head reads the actor's current backbone.
+            config.actor_rollout_ref.model.use_remove_padding = False
+            config.critic.model.use_remove_padding = False
+            config.critic.model.enable_gradient_checkpointing = False
     if args.mode == "smoke":
         world_size = args.gpus * args.nnodes
         # Keep multiple samples per task for critic-free group advantages.
-        config.env.rollout.n = 2 if args.method == "gigpo" else 1
+        config.env.rollout.n = 2 if args.method in {"gigpo", "grpo"} else 1
         config.data.train_batch_size = world_size
         config.data.val_batch_size = world_size
         config.actor_rollout_ref.actor.ppo_mini_batch_size = world_size
@@ -94,22 +111,27 @@ def build_config(args):
         config.trainer.val_before_train = False
         config.trainer.test_freq = -1
         config.trainer.save_freq = 1
+        config.trainer.checkpoint_slot_mode = "latest_only"
         # Same GAE/alpha/gamma; horizon is deliberately shorter only for a smoke.
         config.env.max_steps = 3
     if args.resume is not None:
         resume = args.resume.resolve()
-        if resume.name == "latest":
+        if resume.name in {"latest", "best"}:
             if args.checkpoints.resolve() != resume.parent:
-                raise ValueError("For latest, --checkpoints must be its parent directory")
-            config.trainer.resume_mode = "auto"
+                raise ValueError("For latest/best, --checkpoints must be its parent directory")
+            if resume.name == "latest":
+                config.trainer.resume_mode = "auto"
+            else:
+                config.trainer.resume_mode = "resume_path"
+                config.trainer.resume_from_path = str(resume)
         elif re.fullmatch(r"global_step_\d+", resume.name):
             config.trainer.resume_mode = "resume_path"
             config.trainer.resume_from_path = str(resume)
         else:
-            raise ValueError("--resume must name latest or global_step_<N>, not best")
+            raise ValueError("--resume must name latest, best, or global_step_<N>")
     if args.mode == "eval":
-        if args.resume is None or args.decode_seed is None:
-            raise ValueError("eval requires --resume and --decode-seed")
+        if (args.resume is None and not args.initial_model) or args.decode_seed is None:
+            raise ValueError("eval requires --resume (or --initial-model) and --decode-seed")
         # A fixed trained Actor needs no Critic for inference. Avoid loading or
         # allocating a new Critic whose RNG could contaminate the comparison.
         config.algorithm.adv_estimator = "gigpo"
@@ -117,6 +139,8 @@ def build_config(args):
         config.env.rollout.n = 1
         config.trainer.val_only = True
         config.trainer.val_before_train = True
+        if args.initial_model:
+            config.trainer.resume_mode = "disable"
         config.trainer.test_freq = config.trainer.save_freq = -1
         config.data.val_batch_size = 140 if args.dataset == "alfworld" else 100
         config.actor_rollout_ref.rollout.seed = args.decode_seed
@@ -150,14 +174,30 @@ def build_config(args):
         if name.startswith(("NCCL_", "TORCH_NCCL_", "VLLM_")) or name in (
             "ALFWORLD_DATA", "JAVA_HOME", "JAVA_LD_LIBRARY_PATH", "TORCH_DISTRIBUTED_DEBUG",
             "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+            "VETTA_TORCH_PORT_RANGE",
         ):
             env_vars[name] = value
+    if config.algorithm.get("shared_actor_critic", False) and args.mode != "eval":
+        config.actor_rollout_ref.shared_critic = OmegaConf.create(
+            OmegaConf.to_container(config.critic, resolve=True)
+        )
     validate_resolved_config(config)
     return config
 
 
 def validate_resolved_config(config):
     """Check the effective settings after method and user overrides."""
+    if config.algorithm.get("shared_actor_critic", False) and not config.trainer.get("val_only", False):
+        if config.algorithm.adv_estimator not in {"turn_ppo", "sao_skip_observation"}:
+            raise ValueError("Shared actor/value backbone supports Turn-PPO and Token-PPO only")
+        if config.actor_rollout_ref.actor.strategy != "fsdp":
+            raise ValueError("Shared actor/value backbone currently supports FSDP1 only")
+        if config.actor_rollout_ref.model.use_remove_padding or config.critic.model.use_remove_padding:
+            raise ValueError("Shared actor/value backbone requires padded text forward passes")
+        if int(config.critic.model.num_value_heads) != 1:
+            raise ValueError("Shared actor/value backbone requires one value head")
+        if config.critic.model.fsdp_config.param_offload or config.actor_rollout_ref.actor.fsdp_config.param_offload:
+            raise ValueError("Shared actor/value backbone does not support parameter offload")
     world_size = config.trainer.n_gpus_per_node * config.trainer.nnodes
     if world_size <= 0:
         raise ValueError("Total GPU count must be positive")
@@ -177,13 +217,21 @@ def validate_resolved_config(config):
     critic_mini = config.critic.ppo_mini_batch_size * sampling_n
     if critic_mini % world_size or (critic_mini // world_size) % config.critic.ppo_micro_batch_size_per_gpu:
         raise ValueError("Critic micro-batch must divide the effective per-GPU mini-batch")
-    if config.algorithm.adv_estimator == "gigpo" and not config.trainer.val_only and n < 2:
-        raise ValueError("GiGPO training needs at least two rollouts per task")
+    if config.algorithm.adv_estimator in {"gigpo", "grpo"} and not config.trainer.val_only and n < 2:
+        raise ValueError(f"{config.algorithm.adv_estimator} training needs at least two rollouts per task")
     if not config.trainer.val_only and config.data.train_batch_size * n % world_size:
         raise ValueError("Training trajectories (tasks times environment rollouts) must divide evenly across GPUs")
     turn = config.algorithm.adv_estimator == "turn_ppo"
     if turn != (config.actor_rollout_ref.actor.policy_loss.loss_mode == "turn_ppo"):
         raise ValueError("Turn-PPO requires the matching advantage estimator and policy loss")
+    if (config.trainer.get("checkpoint_slot_mode", "legacy") == "best_latest"
+            and not config.trainer.get("val_only", False)):
+        save_freq = int(config.trainer.save_freq)
+        test_freq = int(config.trainer.test_freq)
+        if save_freq <= 0 or test_freq <= 0 or save_freq % test_freq != 0:
+            raise ValueError(
+                "best_latest requires positive validation/save frequencies, with test_freq dividing save_freq"
+            )
 
 
 def validate_inputs(args, config):
@@ -209,12 +257,21 @@ def validate_inputs(args, config):
     if args.resume is not None:
         if not (args.resume / "actor").is_dir():
             raise FileNotFoundError(args.resume / "actor")
-        if args.mode != "eval" and args.method != "gigpo" and not (args.resume / "critic").is_dir():
+        if (args.mode != "eval" and args.method not in {"gigpo", "grpo", "token_ppo_shared", "token_ppo_shared_grad", "turn_ppo_shared", "turn_ppo_shared_grad"}
+                and not (args.resume / "critic").is_dir()):
             raise FileNotFoundError(args.resume / "critic")
+        if args.mode == "train" and args.method == "turn_ppo_cost":
+            for required in ("data.pt", "turn_cost_controller.json"):
+                if not (args.resume / required).is_file():
+                    raise FileNotFoundError(args.resume / required)
         if args.resume.name == "latest":
             tracker = args.resume.parent / "latest_checkpointed_iteration.txt"
             if not tracker.is_file() or not tracker.read_text().strip().isdigit():
                 raise ValueError("latest requires a valid latest_checkpointed_iteration.txt; never silently restart")
+        elif args.resume.name == "best":
+            tracker = args.resume.parent / "best_checkpointed_iteration.txt"
+            if not tracker.is_file() or not tracker.read_text().strip().isdigit():
+                raise ValueError("best requires a valid best_checkpointed_iteration.txt")
 
 
 def file_sha256(path):
@@ -225,11 +282,29 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def recover_turn_ppo_cost_latest(checkpoints):
+    """Finish or roll back an interrupted latest-slot directory swap."""
+    latest = checkpoints / "latest"
+    previous = checkpoints / ".latest_previous"
+    if not latest.exists() and previous.is_dir():
+        previous.rename(latest)
+    marker = latest / "checkpoint_step.txt"
+    if marker.is_file():
+        step = marker.read_text().strip()
+        if not step.isdigit():
+            raise ValueError(f"Invalid checkpoint step marker: {marker}")
+        tracker = checkpoints / "latest_checkpointed_iteration.txt"
+        if not tracker.is_file() or tracker.read_text().strip() != step:
+            pending = checkpoints / "latest_checkpointed_iteration.txt.tmp"
+            pending.write_text(step)
+            pending.replace(tracker)
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("dataset", choices=["alfworld", "webshop"])
     p.add_argument("mode", choices=["config", "smoke", "train", "eval"])
-    p.add_argument("--method", choices=["vetta", "ppo", "ppo_star", "turn_ppo", "gigpo"], default="vetta")
+    p.add_argument("--method", choices=["vetta", "ppo", "token_ppo", "token_ppo_shared", "token_ppo_shared_grad", "turn_ppo", "turn_ppo_shared", "turn_ppo_shared_grad", "turn_ppo_cost", "gigpo", "grpo"], default="vetta")
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--data", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
@@ -248,6 +323,8 @@ def parser():
     p.add_argument("--val-batch", type=int)
     p.add_argument("--resume", type=Path)
     p.add_argument("--decode-seed", type=int)
+    p.add_argument("--initial-model", action="store_true",
+                   help="Evaluate the pretrained model in --model without loading a training checkpoint")
     p.add_argument("--ray-dir", type=Path, default=Path("/tmp/vetta") / uuid.uuid4().hex[:8])
     return p
 
@@ -256,6 +333,8 @@ def main():
     from omegaconf import OmegaConf
 
     args = parser().parse_args()
+    if args.method == "turn_ppo_cost" and args.mode == "train":
+        recover_turn_ppo_cost_latest(args.checkpoints)
     config = build_config(args)
     if args.mode == "config":
         print(OmegaConf.to_yaml(config, resolve=True))
@@ -298,7 +377,7 @@ def main():
     env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
     env.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN" if args.local_profile else "XFORMERS")
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
-    env["VERL_ALLOW_MODEL_ONLY_CHECKPOINT"] = "1" if args.mode == "eval" else "0"
+    env["VERL_ALLOW_MODEL_ONLY_CHECKPOINT"] = "1" if args.mode == "eval" and not args.initial_model else "0"
     for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
         env.setdefault(key, "1")
     if args.dataset == "webshop":

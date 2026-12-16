@@ -38,6 +38,7 @@ def test_best_observed_scientific_profiles(dataset, alpha, mini, horizon):
     assert config.actor_rollout_ref.actor.ppo_mini_batch_size == config.critic.ppo_mini_batch_size == mini
     assert config.trainer.total_training_steps == 150 and config.trainer.mask_batch_padding
     assert config.trainer.del_local_ckpt_after_load is False
+    assert config.trainer.checkpoint_slot_mode == "best_latest"
 
 
 @pytest.mark.parametrize("dataset,count,key", [("alfworld", 140, "game_index"), ("webshop", 500, "goal_index")])
@@ -65,7 +66,21 @@ def test_explicit_global_step_resume():
     assert config.trainer.resume_from_path.endswith("global_step_25")
 
 
-@pytest.mark.parametrize("method,estimator,heads,layers", [("ppo_star", "sao_skip_observation", 1, 28),
+def test_best_checkpoint_resume():
+    config = runner.build_config(args("alfworld", "eval", "--resume", "/tmp/checkpoints/best", "--decode-seed", "123"))
+    assert config.trainer.resume_mode == "resume_path"
+    assert config.trainer.resume_from_path.endswith("/best")
+
+
+def test_best_checkpoint_requires_validation_at_each_save():
+    config = runner.build_config(args("alfworld", "train"))
+    config.trainer.save_freq = 20
+    config.trainer.test_freq = 15
+    with pytest.raises(ValueError, match="test_freq dividing save_freq"):
+        runner.validate_resolved_config(config)
+
+
+@pytest.mark.parametrize("method,estimator,heads,layers", [("token_ppo", "sao_skip_observation", 1, 28),
                                                           ("turn_ppo", "turn_ppo", 1, 28), ("gigpo", "gigpo", 1, 28)])
 def test_baseline_architectures(method, estimator, heads, layers):
     config = runner.build_config(args("webshop", "train", "--method", method))
@@ -75,6 +90,21 @@ def test_baseline_architectures(method, estimator, heads, layers):
         assert config.actor_rollout_ref.actor.policy_loss.loss_mode == "turn_ppo"
     if method == "gigpo":
         assert config.data.train_batch_size * config.env.rollout.n == 128
+
+
+@pytest.mark.parametrize("method,train_backbone", [
+    ("token_ppo_shared", False), ("token_ppo_shared_grad", True),
+])
+def test_token_ppo_shared_keeps_token_objective(method, train_backbone):
+    config = runner.build_config(args("alfworld", "train", "--method", method))
+    assert config.algorithm.adv_estimator == "sao_skip_observation"
+    assert config.actor_rollout_ref.actor.policy_loss.loss_mode == "vanilla"
+    assert config.algorithm.gamma == config.algorithm.lam == 1.0
+    assert config.algorithm.shared_actor_critic is True
+    assert config.critic.train_backbone is train_backbone
+    assert config.actor_rollout_ref.shared_critic.train_backbone is train_backbone
+    assert config.critic.model.num_value_heads == 1
+    assert config.actor_rollout_ref.model.use_remove_padding is False
 
 
 def test_smoke_is_not_full_protocol():
@@ -90,11 +120,9 @@ def test_invalid_resource_settings_fail_early(extra):
         runner.build_config(args("webshop", "train", *extra))
 
 
-def test_eval_cannot_silently_change_tasks_or_use_best():
+def test_eval_cannot_silently_change_tasks_or_omit_checkpoint():
     with pytest.raises(ValueError):
         runner.build_config(args("webshop", "eval", "--resume", "/tmp/checkpoints/latest", "--decode-seed", "123", "--val-batch", "128"))
-    with pytest.raises(ValueError):
-        runner.build_config(args("alfworld", "eval", "--resume", "/tmp/checkpoints/best", "--decode-seed", "123"))
     with pytest.raises(ValueError):
         runner.build_config(args("alfworld", "eval"))
 
