@@ -79,7 +79,7 @@ python scripts/run.py alfworld train --model "$MODEL" --data "$DATA" \
 
 ## 4. Baseline
 
-沿用上面的 train 命令，添加 `--method ppo_star` / `--method turn_ppo` / `--method gigpo`。PPO* 是单独的完整28层 Critic、跨观察 token GAE 和 token ratio；Turn-PPO 是完整28层 Critic、turn GAE0.95/0.95 和 turn ratio；GiGPO 不创建 Critic，16个初始任务每个采样8次，轨迹预算128。
+沿用上面的 train 命令，添加 `--method token_ppo` / `--method turn_ppo` / `--method gigpo`。PPO* 是单独的完整28层 Critic、跨观察 token GAE 和 token ratio；Turn-PPO 是完整28层 Critic、turn GAE0.95/0.95 和 turn ratio；GiGPO 不创建 Critic，16个初始任务每个采样8次，轨迹预算128。
 
 这里的配方用于受控方法对比，不能声称自动复现所有原论文分数。旧 examples 下的启动脚本保留为参考，不是官方配方入口。
 

@@ -124,7 +124,7 @@ Use the same launcher with `--method` and separate run/checkpoint directories:
 | Method | Flag | Credit and policy update |
 |:---|:---|:---|
 | VETTA | `vetta` | Shallow shared dual-head critic; coordinated credit; token ratio |
-| PPO* | `ppo_star` | Full-depth scalar critic; cross-observation token GAE; token ratio |
+| PPO* | `token_ppo` | Full-depth scalar critic; cross-observation token GAE; token ratio |
 | Turn-PPO | `turn_ppo` | Full-depth scalar critic; turn GAE; whole-response ratio |
 | GiGPO | `gigpo` | Critic-free; 16 tasks x 8 rollouts |
 

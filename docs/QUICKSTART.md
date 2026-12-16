@@ -167,7 +167,7 @@ Set `DATASET`, `DATA`, and the micro-batches for the chosen benchmark above.
 Choose one method and create separate run/checkpoint paths:
 
 ```bash
-export METHOD=ppo_star   # Full-depth, cross-observation token PPO
+export METHOD=token_ppo   # Full-depth, cross-observation token PPO
 # export METHOD=turn_ppo # Full-depth, turn GAE + whole-response ratio
 # export METHOD=gigpo    # Critic-free, 16 tasks x 8 rollouts
 export RUN_ID="$(date +%Y%m%d-%H%M%S)"

@@ -38,15 +38,16 @@ STUDENT_MODEL=${STUDENT_MODEL:-"${MODEL_HOME}/Qwen/Qwen3-1___7B"}
 - WebShop 的三份 JSON 已软链接到仓库 `agent_system/environments/env_package/webshop/webshop/data/`，实际数据保留在上述数据根目录。JDK 11 位于 `runtime/java11`，spaCy `en_core_web_sm` 为 3.8.0，Pyserini 使用的缺包 `faiss-cpu` 为 1.10.0；Lucene indexes 已按 1000 商品生成。启动器会自动设置 JDK 路径，`verl` 中已有包版本未改。WebShop CPU reset/search 检查已通过。
 - 不把大数据和模型搬进 Git 仓库。
 
-输出在仓库内分开保存，`PROJECT_NAME` 默认 `vetta_local`，`EXP_NAME` 默认由数据集、方法和模型名组成，`RUN_ID` 默认当前时间：
+输出按数据集和方法/模型尺寸命名，`PROJECT_NAME` 默认取 `DATASET`，`EXP_NAME` 默认是 `${METHOD}_${MODEL_SIZE}`（例如 `ppo_1.7b`），`RUN_ID` 默认当前时间：
 
 | 内容 | 路径 |
 | --- | --- |
-| Checkpoint | `ckpts/$PROJECT_NAME/$EXP_NAME/$RUN_ID/` |
-| TensorBoard event | `tensorboard_log/$PROJECT_NAME/$EXP_NAME/$RUN_ID/` |
+| Checkpoint | `ckpts/$PROJECT_NAME/$EXP_NAME/` |
+| TensorBoard event | `tensorboard_log/$PROJECT_NAME/$EXP_NAME/` |
 | Console、resolved config、验证记录 | `vetta-work/runs/$PROJECT_NAME/$EXP_NAME/$RUN_ID/` |
 
 `vetta-work/`、`tensorboard_log/`、`ckpts/` 已加入 Git 忽略规则。可复用的启动代码应放在 `scripts/train/`，不要只放在被忽略的工作目录中。TensorBoard 与 checkpoint 必须使用独立目录树。
+Checkpoint 使用稳定路径以便断点续训；控制台记录按 `RUN_ID` 分开。同一 TensorBoard 目录下多次运行的 event 会作为同一个 TensorBoard run 展示。新建独立 checkpoint 实验时显式设置独立 `CKPTS_DIR`。
 
 ## 关键训练命令
 
@@ -55,12 +56,12 @@ STUDENT_MODEL=${STUDENT_MODEL:-"${MODEL_HOME}/Qwen/Qwen3-1___7B"}
 ```bash
 ./scripts/train/vetta.sh
 ./scripts/train/ppo.sh
-./scripts/train/ppo_star.sh
+./scripts/train/token_ppo.sh
 ./scripts/train/turn_ppo.sh
 ./scripts/train/gigpo.sh
 ```
 
-上面的命令是备选入口，不要把五个方法同时启动在同一组 GPU 上。默认使用 ALFWorld、本地 Qwen3-1.7B、150 次更新，每 5 步验证/保存。切换 WebShop 只需要选择数据集：
+上面的命令是备选入口，不要把五个方法同时启动在同一组 GPU 上。默认使用 ALFWorld、本地 Qwen3-1.7B、150 次更新；训练开始前不做验证，之后每 10 步验证/保存。切换 WebShop 只需要选择数据集：
 
 ```bash
 DATASET=webshop ./scripts/train/vetta.sh
@@ -81,13 +82,13 @@ DATASET=webshop ./scripts/train/vetta.sh
 
 完整评测由用户在正式资源上执行，必须指向真实、完整的训练 checkpoint。默认配方最终训练到 step150，使用 decoding seeds **123、456、789**，ALFWorld Seen140 / WebShop Fixed500。
 
-以下示例评测 ALFWorld VETTA；把 `TRAIN_RUN_ID` 替换成实际训练目录名。其他方法替换 `EXP_NAME` 和方法脚本；WebShop 同时设置 `DATASET=webshop`。
+以下示例评测 ALFWorld VETTA；`TRAIN_RUN_ID` 用于标记评测日志，可填训练控制台目录对应的 run ID。checkpoint 目录固定为数据集/方法/模型尺寸，不含 `RUN_ID`。其他方法替换 `EXP_NAME` 和方法脚本；WebShop 同时设置 `DATASET=webshop`。
 
 ```bash
 TRAIN_RUN_ID=实际训练RUN_ID
-export PROJECT_NAME=vetta_local
-export EXP_NAME=alfworld-vetta-Qwen3-1___7B
-export CKPTS_DIR="$PWD/ckpts/$PROJECT_NAME/$EXP_NAME/$TRAIN_RUN_ID"
+export PROJECT_NAME=alfworld
+export EXP_NAME=vetta_1.7b
+export CKPTS_DIR="$PWD/ckpts/$PROJECT_NAME/$EXP_NAME"
 
 test "$(cat "$CKPTS_DIR/latest_checkpointed_iteration.txt")" = 150
 for seed in 123 456 789; do
@@ -102,7 +103,7 @@ python scripts/summarize_eval.py \
   "$EVAL_ROOT/eval-$TRAIN_RUN_ID-seed789"
 ```
 
-`summarize_eval.py` 只汇总同一个 step150 checkpoint、相同模型/任务清单和三个指定 seeds 的完整评测；自定义训练步数不应误标为这个端点评测协议。评测日志与 TensorBoard 采用新的 `RUN_ID`，checkpoint 路径复用原训练目录。
+`summarize_eval.py` 只汇总同一个 step150 checkpoint、相同模型/任务清单和三个指定 seeds 的完整评测；自定义训练步数不应误标为这个端点评测协议。评测控制台记录采用新的 `RUN_ID`，TensorBoard 使用数据集/方法/模型尺寸目录，checkpoint 路径复用稳定的训练目录。
 
 ## 本地两卡调试与检查
 
