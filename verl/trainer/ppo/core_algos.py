@@ -434,62 +434,55 @@ def compute_grpo_outcome_advantage(
     index: np.ndarray,
     traj_index: np.ndarray,
     epsilon: float = 1e-6,
-    norm_adv_by_std_in_grpo: str = True,
-    compute_mean_std_cross_steps: bool = True,
+    norm_adv_by_std_in_grpo: bool = True,
+    sample_valid_mask: torch.Tensor | None = None,
 ):
-    """
-    Compute advantage for GRPO, operating only on Outcome reward
-    (with only one scalar reward for each response).
-    Args:
-        token_level_rewards: `(torch.Tensor)`
-            shape is (bs, response_length)
-        response_mask: `(torch.Tensor)`
-            shape is (bs, response_length)
-        norm_adv_by_std_in_grpo: (bool)
-            whether to scale the GRPO advantage.
-            If True, the advantage is scaled by the std, as in the original GRPO.
-            If False, the advantage is not scaled, as in Dr.GRPO (https://arxiv.org/abs/2503.20783).
-        compute_mean_std_cross_steps: bool
-            If True (more stable), the mean and std are computed across steps within one group. 
-            If False (i.e., standard episode-level adv), the mean and std are computed across trajectories within one group.
+    """Normalize complete-episode returns within each task's rollout group.
 
-    Returns:
-        advantages: `(torch.Tensor)`
-            shape is (bs, response_length)
-        Returns: `(torch.Tensor)`
-            shape is (bs, response_length)
+    Each row is one environment turn. All turns of a trajectory receive the
+    same episode-relative advantage; only generated response tokens are trained.
     """
-    scores = token_level_rewards.sum(dim=-1)
+    if token_level_rewards.shape != response_mask.shape:
+        raise ValueError("GRPO rewards and response mask must have the same shape")
+    batch_size = token_level_rewards.size(0)
+    if len(index) != batch_size or len(traj_index) != batch_size:
+        raise ValueError("GRPO task and trajectory IDs must match the batch size")
+    if sample_valid_mask is None:
+        valid_rows = response_mask.bool().any(dim=-1)
+    else:
+        if sample_valid_mask.numel() != batch_size:
+            raise ValueError("GRPO sample validity mask must match the batch size")
+        valid_rows = sample_valid_mask.bool().reshape(-1) & response_mask.bool().any(dim=-1)
 
-    id2score = defaultdict(list)
-    id2mean = {}
-    id2std = {}
-    seen_pairs = set()
+    advantages = torch.zeros_like(token_level_rewards)
     with torch.no_grad():
-        bsz = scores.shape[0]
-        for i in range(bsz):
-            if (index[i], traj_index[i]) in seen_pairs:
-                continue
-            id2score[index[i]].append(scores[i])
-            if not compute_mean_std_cross_steps:
-                seen_pairs.add((index[i], traj_index[i]))
-        for idx in id2score:
-            if len(id2score[idx]) == 1:
-                id2mean[idx] = torch.tensor(0.0)
-                id2std[idx] = torch.tensor(1.0)
-            elif len(id2score[idx]) > 1:
-                id2mean[idx] = torch.mean(torch.tensor(id2score[idx]))
-                id2std[idx] = torch.std(torch.tensor([id2score[idx]]))
-            else:
-                raise ValueError(f"no score in prompt index: {idx}")
-        for i in range(bsz):
-            if norm_adv_by_std_in_grpo:
-                scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
-            else:
-                scores[i] = scores[i] - id2mean[index[i]]
-        scores = scores.unsqueeze(-1) * response_mask
+        episode_returns = defaultdict(lambda: torch.zeros((), dtype=torch.float32, device=token_level_rewards.device))
+        group_episodes = defaultdict(dict)
+        row_keys = {}
+        turn_rewards = token_level_rewards.float().sum(dim=-1)
+        for row in valid_rows.nonzero(as_tuple=True)[0].tolist():
+            task_id, episode_id = index[row], traj_index[row]
+            key = (task_id, episode_id)
+            episode_returns[key] = episode_returns[key] + turn_rewards[row]
+            group_episodes[task_id][episode_id] = key
+            row_keys[row] = key
 
-    return scores, scores
+        episode_advantages = {}
+        for task_id, episodes in group_episodes.items():
+            keys = list(episodes.values())
+            if len(keys) < 2:
+                episode_advantages[keys[0]] = torch.zeros_like(episode_returns[keys[0]])
+                continue
+            returns = torch.stack([episode_returns[key] for key in keys])
+            centered = returns - returns.mean()
+            if norm_adv_by_std_in_grpo:
+                centered = centered / (returns.std(unbiased=True) + epsilon)
+            episode_advantages.update(zip(keys, centered))
+
+        for row, key in row_keys.items():
+            advantages[row] = episode_advantages[key] * response_mask[row]
+
+    return advantages, advantages
 
 
 def compute_grpo_passk_outcome_advantage(

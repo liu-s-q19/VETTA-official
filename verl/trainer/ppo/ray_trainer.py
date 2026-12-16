@@ -20,6 +20,7 @@ This trainer supports model-agonistic model initialization with huggingface
 
 import json
 import os
+import shutil
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager
@@ -418,6 +419,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             index=data.non_tensor_batch["uid"],
             traj_index=data.non_tensor_batch['traj_uid'],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            sample_valid_mask=data.batch.get("sample_valid_mask"),
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
@@ -612,6 +614,14 @@ class RayPPOTrainer:
 
         self.use_turn_critic = self.config.algorithm.adv_estimator == AdvantageEstimator.DUAL_CRITIC_HYBRID
         self.use_unified_luna = self.config.algorithm.adv_estimator == AdvantageEstimator.LUNA_UNIFIED
+        self.use_shared_critic = bool(self.config.algorithm.get("shared_actor_critic", False)) and not self.config.trainer.get("val_only", False)
+        turn_cost_cfg = self.config.algorithm.get("turn_cost", {})
+        self.use_turn_cost = bool(turn_cost_cfg.get("enabled", False)) and not self.config.trainer.get("val_only", False)
+        if self.use_turn_cost and self.config.algorithm.adv_estimator != AdvantageEstimator.TURN_PPO:
+            raise ValueError("Adaptive turn cost currently requires Turn-PPO")
+        self.turn_cost_cfg = turn_cost_cfg
+        self.turn_cost_coef = float(turn_cost_cfg.get("initial_coef", 0.0))
+        self._turn_cost_pending_mean = None
         if self.use_turn_critic and Role.TurnCritic not in role_worker_mapping:
             raise ValueError("dual_critic_hybrid requires a TurnCritic worker")
         if self.use_unified_luna and int(self.config.critic.model.get("num_value_heads", 1)) not in (1, 2):
@@ -620,8 +630,54 @@ class RayPPOTrainer:
         self._validate_config()
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
+    def _apply_turn_cost(self, batch: DataProto):
+        """Subtract the current dual cost once per environment response/turn."""
+        if not self.use_turn_cost:
+            return {}
+        traj_ids = np.asarray(batch.non_tensor_batch["traj_uid"], dtype=object)
+        step_ids = np.asarray(batch.non_tensor_batch["step_id"], dtype=np.int64)
+        unique = {}
+        for traj_id, step_id in zip(traj_ids, step_ids):
+            unique.setdefault(traj_id, set()).add(int(step_id))
+        turn_counts = [len(steps) for steps in unique.values()]
+        if not turn_counts:
+            raise ValueError("Adaptive turn cost received an empty trajectory batch")
+        mean_turns = float(np.mean(turn_counts))
+
+        rewards = batch.batch["token_level_rewards"]
+        response_mask = batch.batch["response_mask"]
+        if rewards.shape != response_mask.shape or rewards.size(0) != len(traj_ids):
+            raise ValueError("Turn-cost reward and response masks must align with trajectory rows")
+        with torch.no_grad():
+            for row in range(rewards.size(0)):
+                positions = torch.nonzero(response_mask[row] > 0, as_tuple=False).flatten()
+                if positions.numel():
+                    rewards[row, positions[-1]] -= self.turn_cost_coef
+        self._turn_cost_pending_mean = mean_turns
+        return {
+            "turn_cost/mean_turns": mean_turns,
+            "turn_cost/target_turns": float(self.turn_cost_cfg.target_turns),
+            "turn_cost/coef_used": self.turn_cost_coef,
+        }
+
+    def _update_turn_cost_controller(self):
+        if not self.use_turn_cost or self._turn_cost_pending_mean is None:
+            return {}
+        target = float(self.turn_cost_cfg.target_turns)
+        dual_lr = float(self.turn_cost_cfg.dual_lr)
+        max_coef = float(self.turn_cost_cfg.max_coef)
+        self.turn_cost_coef = float(np.clip(
+            self.turn_cost_coef + dual_lr * (self._turn_cost_pending_mean - target),
+            0.0,
+            max_coef,
+        ))
+        self._turn_cost_pending_mean = None
+        return {"turn_cost/coef_next": self.turn_cost_coef}
+
     def _validate_config(self):
         config = self.config
+        if self.use_turn_cost and float(self.turn_cost_cfg.get("target_turns", 0.0)) <= 0:
+            raise ValueError("algorithm.turn_cost.target_turns must be positive")
         turn_ppo_estimator = config.algorithm.adv_estimator == AdvantageEstimator.TURN_PPO
         turn_ppo_loss = config.actor_rollout_ref.actor.policy_loss.loss_mode == "turn_ppo"
         if turn_ppo_estimator != turn_ppo_loss:
@@ -1102,7 +1158,7 @@ class RayPPOTrainer:
             raise NotImplementedError
 
         # create critic
-        if self.use_critic:
+        if self.use_critic and not self.use_shared_critic:
             resource_pool = self.resource_pool_manager.get_resource_pool(Role.Critic)
             critic_cls = RayClassWithInitArgs(cls=self.role_worker_mapping[Role.Critic], config=self.config.critic)
             self.resource_pool_to_cls[resource_pool]["critic"] = critic_cls
@@ -1144,7 +1200,7 @@ class RayPPOTrainer:
             spawn_wg = wg_dict.spawn(prefix_set=class_dict.keys())
             all_wg.update(spawn_wg)
 
-        if self.use_critic:
+        if self.use_critic and not self.use_shared_critic:
             self.critic_wg = all_wg["critic"]
             self.critic_wg.init_model()
 
@@ -1163,6 +1219,8 @@ class RayPPOTrainer:
         # we should create rollout at the end so that vllm can have a better estimation of kv cache memory
         self.actor_rollout_wg = all_wg["actor_rollout"]
         self.actor_rollout_wg.init_model()
+        if self.use_shared_critic:
+            self.critic_wg = self.actor_rollout_wg
 
         # create async rollout manager and request scheduler
         self.async_rollout_mode = False
@@ -1176,7 +1234,14 @@ class RayPPOTrainer:
     def _save_checkpoint(self, checkpoint_slot=None):
         # path: given_path + `/global_step_{global_steps}` + `/actor`
         folder_name = checkpoint_slot or f"global_step_{self.global_steps}"
-        local_global_step_folder = os.path.join(self.config.trainer.default_local_dir, folder_name)
+        checkpoint_root = self.config.trainer.default_local_dir
+        atomic_latest = self.use_turn_cost and checkpoint_slot == "latest" and self.config.trainer.default_hdfs_dir is None
+        if atomic_latest:
+            local_global_step_folder = os.path.join(checkpoint_root, ".latest_staging")
+            if os.path.exists(local_global_step_folder):
+                shutil.rmtree(local_global_step_folder)
+        else:
+            local_global_step_folder = os.path.join(checkpoint_root, folder_name)
 
         print(f"local_global_step_folder: {local_global_step_folder}")
         actor_local_path = os.path.join(local_global_step_folder, "actor")
@@ -1191,8 +1256,11 @@ class RayPPOTrainer:
         max_turn_critic_ckpt_to_keep = self.config.trainer.get("max_turn_critic_ckpt_to_keep", None) if not remove_previous_ckpt_in_save else 1
 
         self.actor_rollout_wg.save_checkpoint(actor_local_path, actor_remote_path, self.global_steps, max_ckpt_to_keep=max_actor_ckpt_to_keep)
+        if self.use_turn_cost:
+            with open(os.path.join(local_global_step_folder, "turn_cost_controller.json"), "w") as state_file:
+                json.dump({"coef": self.turn_cost_coef}, state_file)
 
-        if self.use_critic:
+        if self.use_critic and not self.use_shared_critic:
             critic_local_path = os.path.join(local_global_step_folder, "critic")
             critic_remote_path = None if self.config.trainer.default_hdfs_dir is None else os.path.join(self.config.trainer.default_hdfs_dir, folder_name, "critic")
             self.critic_wg.save_checkpoint(critic_local_path, critic_remote_path, self.global_steps, max_ckpt_to_keep=max_critic_ckpt_to_keep)
@@ -1212,11 +1280,26 @@ class RayPPOTrainer:
         dataloader_state_dict = self.train_dataloader.state_dict()
         torch.save(dataloader_state_dict, dataloader_local_path)
 
+        if atomic_latest:
+            with open(os.path.join(local_global_step_folder, "checkpoint_step.txt"), "w") as f:
+                f.write(str(self.global_steps))
+            previous = os.path.join(checkpoint_root, ".latest_previous")
+            latest = os.path.join(checkpoint_root, "latest")
+            if os.path.exists(previous):
+                shutil.rmtree(previous)
+            if os.path.exists(latest):
+                os.rename(latest, previous)
+            os.rename(local_global_step_folder, latest)
+
         if checkpoint_slot in (None, "latest"):
             # latest checkpointed iteration tracker (for atomic usage)
             local_latest_checkpointed_iteration = os.path.join(self.config.trainer.default_local_dir, "latest_checkpointed_iteration.txt")
-            with open(local_latest_checkpointed_iteration, "w") as f:
+            tracker_write_path = local_latest_checkpointed_iteration + ".tmp" if atomic_latest else local_latest_checkpointed_iteration
+            with open(tracker_write_path, "w") as f:
                 f.write(str(self.global_steps))
+            if atomic_latest:
+                os.replace(tracker_write_path, local_latest_checkpointed_iteration)
+                shutil.rmtree(previous, ignore_errors=True)
 
     def _load_checkpoint(self):
         if self.config.trainer.resume_mode == "disable":
@@ -1245,11 +1328,22 @@ class RayPPOTrainer:
         else:
             if self.config.trainer.resume_mode == "resume_path":
                 assert isinstance(self.config.trainer.resume_from_path, str), "resume ckpt must be str type"
-                assert "global_step_" in self.config.trainer.resume_from_path, "resume ckpt must specify the global_steps"
                 global_step_folder = self.config.trainer.resume_from_path
                 if not os.path.isabs(global_step_folder):
                     working_dir = os.getcwd()
                     global_step_folder = os.path.join(working_dir, global_step_folder)
+                slot_name = os.path.basename(global_step_folder)
+                if slot_name in ("latest", "best"):
+                    tracker_name = f"{slot_name}_checkpointed_iteration.txt"
+                    tracker_path = os.path.join(os.path.dirname(global_step_folder), tracker_name)
+                    if not os.path.isfile(tracker_path):
+                        raise FileNotFoundError(f"Checkpoint slot {slot_name!r} is missing tracker {tracker_path}")
+                    with open(tracker_path) as tracker_file:
+                        tracker_value = tracker_file.read().strip()
+                    if not tracker_value.isdigit():
+                        raise ValueError(f"Invalid checkpoint tracker {tracker_path}: {tracker_value!r}")
+                else:
+                    assert "global_step_" in global_step_folder, "resume ckpt must be best/latest or global_step_<N>"
         print(f"Load from checkpoint folder: {global_step_folder}")
         # set global step
         if os.path.basename(global_step_folder) in ("latest", "best"):
@@ -1261,6 +1355,12 @@ class RayPPOTrainer:
 
         print(f"Setting global step to {self.global_steps}")
         print(f"Resuming from {global_step_folder}")
+        if self.use_turn_cost:
+            state_path = os.path.join(global_step_folder, "turn_cost_controller.json")
+            if os.path.isfile(state_path):
+                with open(state_path) as state_file:
+                    self.turn_cost_coef = float(json.load(state_file)["coef"])
+            print(f"Adaptive turn-cost coefficient: {self.turn_cost_coef:.6f}")
 
         actor_path = os.path.join(global_step_folder, "actor")
         critic_path = os.path.join(global_step_folder, "critic")
@@ -1268,7 +1368,7 @@ class RayPPOTrainer:
         # load actor
         self.actor_rollout_wg.load_checkpoint(actor_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load)
         # load critic
-        if self.use_critic:
+        if self.use_critic and not self.use_shared_critic:
             self.critic_wg.load_checkpoint(critic_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load)
         if self.use_turn_critic:
             self.turn_critic_wg.load_checkpoint(turn_critic_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load)
@@ -1548,6 +1648,8 @@ class RayPPOTrainer:
                         else:
                             batch.batch["token_level_rewards"] = batch.batch["token_level_scores"]
 
+                        metrics.update(self._apply_turn_cost(batch))
+
                         # compute advantages, executed on the driver process
 
                         norm_adv_by_std_in_grpo = self.config.algorithm.get("norm_adv_by_std_in_grpo", True)  # GRPO adv normalization factor
@@ -1673,6 +1775,7 @@ class RayPPOTrainer:
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
+                    metrics.update(self._update_turn_cost_controller())
 
                     if audit_dir and audit_cfg.get("stop_after_update", True):
                         from verl.trainer.ppo.update_audit import write_audit

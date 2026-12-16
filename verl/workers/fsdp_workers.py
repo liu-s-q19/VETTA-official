@@ -571,6 +571,51 @@ class ActorRolloutRefWorker(Worker):
             self.actor = DataParallelPPOActor(config=self.config.actor, actor_module=self.actor_module_fsdp, actor_optimizer=self.actor_optimizer)
             self.actor.padding_dp_group = (self.ulysses_device_mesh.get_group("dp")
                                            if self.ulysses_device_mesh is not None else None)
+            if self.config.get("shared_critic") is not None:
+                if self.ulysses_sequence_parallel_size != 1 or self._is_lora:
+                    raise ValueError("Shared actor/value backbone supports text FSDP without LoRA or sequence parallelism")
+                from omegaconf import OmegaConf
+                from verl.workers.critic.shared_actor_value import SharedActorBackpropPPOCritic, SharedActorPPOCritic, SharedActorValueModel
+                from verl.utils.torch_functional import get_constant_schedule_with_warmup
+
+                self.shared_critic_config = OmegaConf.create(
+                    OmegaConf.to_container(self.config.shared_critic, resolve=True)
+                )
+                self.shared_critic_config.ppo_mini_batch_size //= self.world_size
+                train_backbone = bool(self.config.shared_critic.get("train_backbone", False))
+                self.shared_value_model = SharedActorValueModel(
+                    self.actor_module_fsdp, self.actor_model_config.hidden_size,
+                    train_backbone=train_backbone,
+                ).to(get_torch_device().current_device())
+                dist.broadcast(self.shared_value_model.score.weight.data, src=0)
+                self.shared_value_optimizer = torch.optim.AdamW(
+                    self.shared_value_model.parameters(),
+                    lr=float(self.shared_critic_config.optim.lr),
+                    weight_decay=float(self.shared_critic_config.optim.weight_decay),
+                )
+                warmup_steps = int(self.shared_critic_config.optim.get("lr_warmup_steps", -1))
+                if warmup_steps < 0:
+                    warmup_steps = int(
+                        float(self.shared_critic_config.optim.get("lr_warmup_steps_ratio", 0.0))
+                        * int(self.shared_critic_config.optim.total_training_steps)
+                    )
+                self.shared_value_scheduler = get_constant_schedule_with_warmup(
+                    self.shared_value_optimizer,
+                    num_warmup_steps=warmup_steps,
+                )
+                critic_cls = SharedActorBackpropPPOCritic if train_backbone else SharedActorPPOCritic
+                extra_critic_args = ({
+                    "actor_module": self.actor_module_fsdp,
+                    "actor_optimizer": self.actor_optimizer,
+                    "actor_grad_clip": self.config.actor.grad_clip,
+                } if train_backbone else {})
+                self.shared_value_critic = critic_cls(
+                    config=self.shared_critic_config,
+                    critic_module=self.shared_value_model,
+                    critic_optimizer=self.shared_value_optimizer,
+                    **extra_critic_args,
+                )
+                self.shared_value_critic.padding_dp_group = None
 
         if self._is_rollout:
             self.rollout, self.rollout_sharding_manager = self._build_rollout(trust_remote_code=self.config.model.get("trust_remote_code", False))
@@ -646,6 +691,36 @@ class ActorRolloutRefWorker(Worker):
             log_gpu_memory_usage("After offload actor optimizer during update_actor", logger=logger)
 
         return output
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_values(self, data: DataProto):
+        if not hasattr(self, "shared_value_critic"):
+            raise RuntimeError("compute_values requires the shared actor/value configuration")
+        data = data.to(get_torch_device().current_device())
+        data.meta_info["micro_batch_size"] = self.shared_critic_config.forward_micro_batch_size_per_gpu
+        data.meta_info["max_token_len"] = self.shared_critic_config.forward_max_token_len_per_gpu
+        data.meta_info["use_dynamic_bsz"] = self.shared_critic_config.use_dynamic_bsz
+        with self.ulysses_sharding_manager:
+            data = self.ulysses_sharding_manager.preprocess_data(data=data)
+            values = self.shared_value_critic.compute_values(data=data)
+            output = DataProto.from_dict(tensors={"values": values})
+            output = self.ulysses_sharding_manager.postprocess_data(data=output)
+        return output.to("cpu")
+
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def update_critic(self, data: DataProto):
+        if not hasattr(self, "shared_value_critic"):
+            raise RuntimeError("update_critic requires the shared actor/value configuration")
+        data = data.to(get_torch_device().current_device())
+        with self.ulysses_sharding_manager:
+            data = self.ulysses_sharding_manager.preprocess_data(data=data)
+            metrics = self.shared_value_critic.update_critic(data=data)
+            self.shared_value_scheduler.step()
+            metrics["critic/lr"] = self.shared_value_scheduler.get_last_lr()[0]
+            metrics["perf/mfu/critic"] = 0.0
+            output = DataProto(batch=None, meta_info={"metrics": metrics})
+            output = self.ulysses_sharding_manager.postprocess_data(data=output)
+        return output.to("cpu")
 
     @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
     def generate_sequences(self, prompts: DataProto):
@@ -763,6 +838,17 @@ class ActorRolloutRefWorker(Worker):
 
         self.checkpoint_manager.save_checkpoint(local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep)
         dist.barrier()
+        if hasattr(self, "shared_value_model"):
+            if dist.get_rank() == 0:
+                torch.save(
+                    {
+                        "model": self.shared_value_model.state_dict(),
+                        "optimizer": self.shared_value_optimizer.state_dict(),
+                        "scheduler": self.shared_value_scheduler.state_dict(),
+                    },
+                    os.path.join(local_path, "shared_value_head.pt"),
+                )
+            dist.barrier()
 
         if self._is_lora and isinstance(self.actor_module, PeftModel):
             lora_save_path = os.path.join(local_path, "lora_adapter")
@@ -794,10 +880,23 @@ class ActorRolloutRefWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
+        if hasattr(self, "shared_value_model"):
+            value_path = os.path.join(local_path, "shared_value_head.pt")
+            if not os.path.isfile(value_path):
+                raise FileNotFoundError(f"Shared value head checkpoint is missing: {value_path}")
+            # ``current_device()`` returns an integer index, which is not a
+            # valid ``torch.load(map_location=...)`` argument. Load this small
+            # sidecar on CPU; load_state_dict copies tensors to their target
+            # parameter devices, including optimizer state.
+            state = torch.load(value_path, map_location="cpu", weights_only=False)
         if self._is_offload_param:
             load_fsdp_model_to_gpu(self.actor_module_fsdp)
 
         self.checkpoint_manager.load_checkpoint(local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load)
+        if hasattr(self, "shared_value_model"):
+            self.shared_value_model.load_state_dict(state["model"])
+            self.shared_value_optimizer.load_state_dict(state["optimizer"])
+            self.shared_value_scheduler.load_state_dict(state["scheduler"])
 
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.actor_module_fsdp)

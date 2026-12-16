@@ -107,10 +107,12 @@ class TaskRunner:
 
         from verl.trainer.ppo.ray_trainer import ResourcePoolManager, Role
 
-        role_worker_mapping = {
-            Role.ActorRollout: ray.remote(actor_rollout_cls),
-            Role.Critic: ray.remote(CriticWorker),
-        }
+        shared_critic = bool(config.algorithm.get("shared_actor_critic", False)) and not config.trainer.get("val_only", False)
+        if shared_critic and config.actor_rollout_ref.actor.strategy != "fsdp":
+            raise ValueError("Shared actor/critic backbone currently requires FSDP1")
+        role_worker_mapping = {Role.ActorRollout: ray.remote(actor_rollout_cls)}
+        if not shared_critic:
+            role_worker_mapping[Role.Critic] = ray.remote(CriticWorker)
 
         use_turn_critic = config.algorithm.adv_estimator == "dual_critic_hybrid"
         if use_turn_critic:
@@ -122,10 +124,9 @@ class TaskRunner:
         resource_pool_spec = {
             global_pool_id: [config.trainer.n_gpus_per_node] * config.trainer.nnodes,
         }
-        mapping = {
-            Role.ActorRollout: global_pool_id,
-            Role.Critic: global_pool_id,
-        }
+        mapping = {Role.ActorRollout: global_pool_id}
+        if not shared_critic:
+            mapping[Role.Critic] = global_pool_id
         if use_turn_critic:
             mapping[Role.TurnCritic] = global_pool_id
 

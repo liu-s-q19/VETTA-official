@@ -16,6 +16,7 @@ the class for Worker
 """
 
 import os
+import secrets
 import socket
 from dataclasses import dataclass
 from typing import Dict
@@ -65,9 +66,26 @@ class WorkerHelper:
         return host_ip
 
     def _get_free_port(self):
-        with socket.socket() as sock:
-            sock.bind(("", 0))
-            return sock.getsockname()[1]
+        port_range = os.environ.get("VETTA_TORCH_PORT_RANGE")
+        if port_range is None:
+            with socket.socket() as sock:
+                sock.bind(("", 0))
+                return sock.getsockname()[1]
+        try:
+            low, high = (int(part) for part in port_range.split(":"))
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"Invalid VETTA_TORCH_PORT_RANGE: {port_range!r}") from exc
+        if not 1 <= low <= high <= 65535:
+            raise ValueError(f"Invalid VETTA_TORCH_PORT_RANGE: {port_range!r}")
+        for _ in range(min(high - low + 1, 128)):
+            port = low + secrets.randbelow(high - low + 1)
+            try:
+                with socket.socket() as sock:
+                    sock.bind(("", port))
+                    return port
+            except OSError:
+                continue
+        raise RuntimeError(f"No free PyTorch rendezvous port found in {port_range}")
 
     def get_availale_master_addr_port(self):
         return self._get_node_ip(), str(self._get_free_port())
