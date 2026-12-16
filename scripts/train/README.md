@@ -2,6 +2,8 @@
 
 `base.sh` 统一模型、数据、通信、节点数和保存位置；根目录的 `vetta.sh`、`ppo.sh`、`token_ppo.sh`、`turn_ppo.sh`、`gigpo.sh`、`grpo.sh` 是通用方法入口。Qwen2.5-1.5B-Instruct 专用入口集中在 `qwen25_1_5b/`，评测入口集中在 `eval/`。原 `examples/` 和论文发布配方继续保留。
 
+WebShop 的 Qwen2.5 入口位于 [`workshop/`](workshop/README.md)，包含与 `qwen25_1_5b/` 对应的方法脚本，默认训练 375 步。
+
 默认模型为本地 `MODEL_HOME/Qwen/Qwen3-1___7B`，`MODEL_HOME` 默认指向 `/nfs/dataset-ofs-prediction/rl_lab/liushiqi/llm/huggingface/models`。不下载模型或安装依赖。PPO/PPO*/Turn-PPO 的完整 critic 层数从模型 `config.json` 读取；VETTA 默认保留 2 层双头 critic。Qwen3 默认关闭 thinking。
 
 各方法脚本默认直接启动训练，不需要额外参数或 `MODE=train`：
