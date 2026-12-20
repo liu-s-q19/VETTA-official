@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 from omegaconf import OmegaConf
 import pytest
@@ -114,7 +115,40 @@ def test_smoke_is_not_full_protocol():
     assert config.actor_rollout_ref.actor.ppo_mini_batch_size == 8
 
 
-@pytest.mark.parametrize("extra", [["--actor-micro", "3"], ["--gpus", "1"], ["--steps", "0"]])
+@pytest.mark.parametrize("dataset", ["alfworld", "webshop"])
+@pytest.mark.parametrize("mode", ["train", "config"])
+def test_update_budget_resolves_epoch_limit_after_overrides(dataset, mode):
+    config = runner.build_config(args(dataset, mode, "--steps", "250"))
+    assert config.trainer.total_epochs == config.trainer.total_training_steps == 250
+    config = runner.build_config(args(dataset, mode, "--steps", "250", "--set", "trainer.total_training_steps=375"))
+    assert config.trainer.total_epochs == config.trainer.total_training_steps == 375
+    config = runner.build_config(args(dataset, mode, "--steps", "250", "--set", "trainer.total_epochs=40"))
+    assert config.trainer.total_training_steps == 250 and config.trainer.total_epochs == 40
+
+
+@pytest.mark.parametrize("checkpoint_step", [250, 251])
+def test_completed_training_resume_skips_extra_update(tmp_path, monkeypatch, checkpoint_step):
+    from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+    from verl.utils import tracking
+
+    finished = []
+    monkeypatch.setattr(tracking, "Tracking", lambda **kwargs: SimpleNamespace(finish=lambda: finished.append(True)))
+    trainer = SimpleNamespace(
+        config=OmegaConf.create({"trainer": {"project_name": "test", "experiment_name": "resume",
+                                             "logger": ["console"], "default_local_dir": str(tmp_path)}}),
+        total_training_steps=250,
+        val_reward_fn=None,
+    )
+    trainer._load_checkpoint = lambda: setattr(trainer, "global_steps", checkpoint_step)
+    RayPPOTrainer.fit(trainer)
+    assert trainer.global_steps == checkpoint_step
+    assert finished == [True]
+
+
+@pytest.mark.parametrize("extra", [
+    ["--actor-micro", "3"], ["--gpus", "1"], ["--steps", "0"],
+    ["--set", "trainer.total_training_steps=0"], ["--set", "trainer.total_epochs=0"],
+])
 def test_invalid_resource_settings_fail_early(extra):
     with pytest.raises(ValueError):
         runner.build_config(args("webshop", "train", *extra))

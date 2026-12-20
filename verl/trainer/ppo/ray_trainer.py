@@ -1438,6 +1438,13 @@ class RayPPOTrainer:
                 logger.finish()
                 return
 
+        # A resumed checkpoint may already be at or beyond the requested
+        # update budget. Stop before advancing to the next global step.
+        if self.global_steps >= self.total_training_steps:
+            pprint(f"Checkpoint step {self.global_steps} already reaches target {self.total_training_steps}")
+            logger.finish()
+            return
+
         # add tqdm
         progress_bar = tqdm(total=self.total_training_steps, initial=self.global_steps, desc="Training Progress")
 

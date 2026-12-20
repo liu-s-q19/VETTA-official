@@ -159,8 +159,14 @@ def build_config(args):
         config.trainer.logger = ["console", "tensorboard"]
     if args.project is not None:
         config.trainer.project_name = args.project
-    if args.overrides:
-        config = OmegaConf.merge(config, OmegaConf.from_dotlist(args.overrides))
+    overrides = OmegaConf.from_dotlist(args.overrides)
+    config = OmegaConf.merge(config, overrides)
+    # The training manifests can contain just one batch per epoch. Allow enough
+    # epochs to reach the resolved update budget, including CLI overrides.
+    # The trainer stops at total_training_steps even with multiple batches.
+    if (args.mode in {"train", "config"} and config.trainer.total_training_steps is not None
+            and "total_epochs" not in overrides.get("trainer", {})):
+        config.trainer.total_epochs = max(config.trainer.total_epochs, config.trainer.total_training_steps)
     # Pass driver settings explicitly to Ray tasks, including on other nodes.
     if "runtime_env" not in config.ray_init:
         config.ray_init.runtime_env = {}
@@ -187,6 +193,12 @@ def build_config(args):
 
 def validate_resolved_config(config):
     """Check the effective settings after method and user overrides."""
+    if not config.trainer.val_only:
+        steps = config.trainer.total_training_steps
+        if steps is not None and steps <= 0:
+            raise ValueError("trainer.total_training_steps must be positive")
+        if config.trainer.total_epochs <= 0:
+            raise ValueError("trainer.total_epochs must be positive")
     if config.algorithm.get("shared_actor_critic", False) and not config.trainer.get("val_only", False):
         if config.algorithm.adv_estimator not in {"turn_ppo", "sao_skip_observation"}:
             raise ValueError("Shared actor/value backbone supports Turn-PPO and Token-PPO only")
