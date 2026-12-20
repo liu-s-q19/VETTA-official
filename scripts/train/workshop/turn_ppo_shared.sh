@@ -10,8 +10,8 @@ export MODEL_SIZE=${MODEL_SIZE:-1.5b}
 export DATASET=webshop
 export EXP_NAME=${EXP_NAME:-turn_ppo_shared_qwen25_1.5b}
 export TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-375}
-export SAVE_FREQ=${SAVE_FREQ:-10}
-export TEST_FREQ=${TEST_FREQ:-10}
+export SAVE_FREQ=${SAVE_FREQ:-15}
+export TEST_FREQ=${TEST_FREQ:-15}
 
 # The method launcher supplies its algorithm settings, checkpoint resume,
 # WebShop manifest paths, Ray setup, and output directories via base.sh.

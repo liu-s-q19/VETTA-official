@@ -76,6 +76,27 @@ def test_qwen25_token_shared_launchers_preview(tmp_path, launcher, train_backbon
     assert config.data.apply_chat_template_kwargs.enable_thinking is False
 
 
+@pytest.mark.parametrize("method", [
+    "vetta", "ppo", "token_ppo", "token_ppo_shared", "token_ppo_shared_grad",
+    "turn_ppo", "turn_ppo_shared", "turn_ppo_shared_grad", "turn_ppo_cost", "gigpo", "grpo",
+])
+def test_webshop_launchers_preview_training_schedule(tmp_path, method):
+    config = preview(tmp_path, f"workshop/{method}")
+    assert config.trainer.total_training_steps == 375
+    assert config.trainer.total_epochs >= 375
+    assert config.trainer.save_freq == config.trainer.test_freq == 15
+    assert config.data.val_batch_size == 128
+    assert config.env.max_steps == 15
+
+
+def test_webshop_launcher_schedule_overrides(tmp_path):
+    config = preview(tmp_path, "workshop/turn_ppo", extra_env={
+        "TOTAL_TRAINING_STEPS": "400", "SAVE_FREQ": "20", "TEST_FREQ": "20",
+    }, overrides=("--set", "trainer.total_training_steps=450"))
+    assert config.trainer.total_training_steps == config.trainer.total_epochs == 450
+    assert config.trainer.save_freq == config.trainer.test_freq == 20
+
+
 def test_multinode_preview_connects_without_local_startup_arguments(tmp_path):
     config = preview(tmp_path, "vetta", extra_env={"NNODES": "4", "NODE_RANK": "2",
                      "DISTRIBUTED_MASTER_HOSTS": "10.1.2.3,10.1.2.4", "LUBAN_AVAILBLE_PORT_0": "6387"})
