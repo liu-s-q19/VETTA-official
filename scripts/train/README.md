@@ -4,6 +4,8 @@
 
 WebShop 的 Qwen2.5 入口位于 [`workshop/`](workshop/README.md)，包含与 `qwen25_1_5b/` 对应的方法脚本，默认训练 375 步。
 
+ScienceWorld 的 Qwen2.5 入口位于 [`scienceworld/`](scienceworld/README.md)，默认 250 步、100 个最大交互 turn；监控和端点评测分别使用独立官方 dev/test fold 中的固定 128/500 个任务。
+
 默认模型为本地 `MODEL_HOME/Qwen/Qwen3-1___7B`，`MODEL_HOME` 默认指向 `/nfs/dataset-ofs-prediction/rl_lab/liushiqi/llm/huggingface/models`。不下载模型或安装依赖。PPO/PPO*/Turn-PPO 的完整 critic 层数从模型 `config.json` 读取；VETTA 默认保留 2 层双头 critic。Qwen3 默认关闭 thinking。
 
 各方法脚本默认直接启动训练，不需要额外参数或 `MODE=train`：
