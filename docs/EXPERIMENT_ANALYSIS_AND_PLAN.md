@@ -156,11 +156,12 @@ ScienceWorld 提供 30 种文本科学实验任务，例如测量熔点、测试
 
 ### 7.2 实现和评测协议
 
-- [ ] 确认官方环境版本、Java/Python 依赖、任务编号和 variation 接口。复用已有本地 Java 11，新增依赖前检查现有 `verl` 核心版本，避免升级既有核心包。
-- [ ] 实现 ScienceWorld 环境 wrapper、action projection、prompt、固定任务索引及对应 release 配置和训练入口，沿用现有 `scripts/train/base.sh`、checkpoint/TensorBoard/控制台目录约定。
-- [ ] CPU 检查 reset/step、不同变体、超时、严格成功、score 和环境关闭，核对并行 worker 的资源需求。根据专家轨迹长度分布及初始策略成功率确定统一 horizon；在正式比较之前固定环境简化选项、训练/评测清单与预算。
+- [x] 确认官方环境版本、Java/Python 依赖、任务编号和 variation 接口。使用独立的 ScienceWorld 1.2.3 / py4j 0.10.9.9 运行时，复用 Java 11，现有 `verl` 核心包版本保持不变。
+- [x] 实现 ScienceWorld 环境 wrapper、action projection、prompt、固定任务索引、release 配置和训练入口，见 [ScienceWorld 训练入口](../scripts/train/scienceworld/README.md)。
+- [x] CPU 检查全部 30 类任务 reset、严格成功、部分进度超时、无效 reset、Ray 分组与固定索引、scripted rollout、真实长度诊断和环境关闭。生成 658 个参考路径长度。Monitor128 与 Fixed500 的 P95 分别为 143 和 148；当前所有 ScienceWorld 方法统一最多交互 100 turns，参考路径更长的固定任务仍保留并记录超时。默认实验配方保持完整环境（无简化选项）、250 次更新。
+- [ ] 正式资源测量初始策略成功率和 JVM/训练批量资源需求，确认 horizon 和训练预算在所有方法中统一。
 - [ ] 主实验使用与当前环境一致的稀疏终点奖励（严格满分成功 +10，否则 0），同时记录原生进度分数以及终止原因。若稀疏奖励导致所有方法缺乏有效成功信号，单独设计统一的终点部分分数或共同 cold-start 对照并保留对应实验标识。
-- [ ] 奖励适配中区分 `done`、timeout 和真正任务完成。RLVMR/BEACON 的部分公开实现使用 `done and score > 0`，会将超时但已有部分分数的轨迹纳入成功统计；我们的严格成功率按完整任务达成判定，必要时另行报告与相关工作兼容的宽松指标。[已确认的实现问题](https://github.com/ZJU-REAL/BEACON/issues/8)
+- [x] 奖励适配中区分 `done`、timeout 和真正任务完成。RLVMR/BEACON 的部分公开实现使用 `done and score > 0`，会将超时但已有部分分数的轨迹纳入成功统计；本实现使用严格满分完成判定。必要时另行报告与相关工作兼容的宽松指标。[已确认的实现问题](https://github.com/ZJU-REAL/BEACON/issues/8)
 
 ### 7.3 实验矩阵与假设
 
@@ -177,9 +178,10 @@ ScienceWorld 提供 30 种文本科学实验任务，例如测量熔点、测试
 
 ### 7.4 需要补充的日志
 
-- [ ] 对每条实际轨迹记录 `traj_uid`、任务/variation、成功、终止原因、turn 数和累计生成 token；对每个 turn 记录序号、reply token、prompt token、有效动作及即时奖励。
-- [ ] 统计 turn 数和 token 数的真实分布（P10/P50/P90/P95、均值和标准差），并按成功/失败、参考长度分组统计。分别记录达到 response 上限和 episode 上限的比例。
-- [ ] 记录 GRPO 组内奖励方差和有效优势组比例，critic explained variance、value loss、actor entropy、PPO KL 和 clipping；Shared Grad 增加 value 更新前后策略 KL 与梯度冲突诊断。
+- [x] ScienceWorld 新增逐轨迹诊断 JSONL，记录 `traj_uid`、任务/variation、成功、终止原因、参考长度、turn 数，以及各 turn 的 reply token、prompt token、有效动作和即时奖励。
+- [x] ScienceWorld TensorBoard 增加 P10/P50/P90/P95、均值和标准差、成功/失败条件长度均值、参考路径长度分组成功率、任务得分、超时率。现有 `response_length/clip_ratio` 继续记录训练 response 上限比例。
+- [x] ScienceWorld 记录训练组内奖励方差和非零优势组比例，保留现有 critic explained variance、value loss、actor entropy、PPO KL 与 clipping。
+- [ ] Shared Grad 增加 value 更新前后策略 KL 与梯度冲突诊断。
 - [ ] 对照已有 ALFWorld/WebShop 数据，并补齐 WebShop 的共享 Token-PPO 与 VETTA，以及 ALFWorld 尚未完成的共享 Token-PPO 实验。
 
-ScienceWorld 当前处于计划阶段，尚未安装或接入，尚无本项目训练/评测结果。代码和 CPU 检查在本地进行，正式多卡训练按项目约定由用户提交。
+截至 2026-12-20，ScienceWorld 已接入并通过 CPU 环境、独立 Ray 小型交互和配置回归验证。额外的熔点测量、未知表面摩擦、植物遗传 reference replay 分别经过 26、177、144 个 agent turns，均获得满分。真实模型训练、初始策略评测和正式 Fixed500 结果仍待正式多卡资源验证。本地原始模型挂载暂不可访问，当前仅使用已有 checkpoint 的 config/tokenizer 快照进行配置与 CPU 文本处理检验。

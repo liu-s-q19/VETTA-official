@@ -144,3 +144,11 @@ tensorboard --logdir ./tensorboard_log
 - 之前通过了配置/回归测试和 TensorBoard event 写入/读回检查；不等于多节点通信和完整训练/评测验收。报告时区分已验证项与待验证项。
 
 更多入口说明见 `scripts/train/README.md`；本地历史诊断保存在被忽略的 `vetta-work/`。
+
+## ScienceWorld 新增实验配方
+
+- Qwen2.5-1.5B 实验入口为 `scripts/train/scienceworld/<method>.sh`，默认直接训练 250 步，10 步验证/保存，128 条真实轨迹/update，100 个最大交互 turn。环境保持完整，无官方简化选项。初始 VETTA residual scale 为 1.0，尚待正式实验验证。
+- 数据与运行时在原 `DATA_ROOT` 下的 `manifests/scienceworld/`、`runtime/scienceworld-1.2.3/`。复用 `runtime/java11/`；独立运行时包含 `scienceworld==1.2.3`、`py4j==0.10.9.9`，已有 `verl` 核心包未改。`SCIENCEWORLD_PYTHON_PATH` 可覆盖运行时位置。
+- 官方 30 类任务的 train/dev/test variation 分别为 3592/1796/1819；训练使用全部官方 train fold，固定 Monitor128 来自 dev，Fixed500 来自 test。保留 `scienceworld_tasks.json`、`reference_lengths.json` 和索引清单，禁止在同一实验的续训或评测中改变任务编号。
+- 严格满分成功 reward=10，其他终止 reward=0。原生进度分数及超时另行记录。ScienceWorld 的默认端点评测为 step250、Fixed500、decoding seeds 123/456/789，与原有 ALFWorld/WebShop step150 正式协议分别管理。
+- 新增 `scienceworld_trajectories.jsonl` 和 TensorBoard 逐轨迹长度/参考长度分组诊断。配置与全部 30 类 CPU reset、oracle 成功、部分进度超时、隔离 Ray 分组交互和 scripted-token rollout 已检查；正式训练及完整评测仍需用户资源。详见 `scripts/train/scienceworld/README.md`。
