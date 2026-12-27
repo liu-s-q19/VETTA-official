@@ -13,6 +13,9 @@ DATA_ROOT=${DATA_ROOT:-"/nfs/dataset-ofs-nmgvoyagermodel-prediction/rl_lab/liush
 DATA=${DATA:-"${DATA_ROOT}/manifests/${DATASET}"}
 export ALFWORLD_DATA=${ALFWORLD_DATA:-"${DATA_ROOT}/alfworld"}
 export MODEL_HOME STUDENT_MODEL
+if [[ "${DATASET}" == scienceworld ]]; then
+    export SCIENCEWORLD_PYTHON_PATH=${SCIENCEWORLD_PYTHON_PATH:-"${DATA_ROOT}/runtime/scienceworld-1.2.3"}
+fi
 
 # Keep the WebShop JDK outside the shared verl Python environment. The local
 # runtime is provisioned under DATA_ROOT and passed through Ray to env workers.

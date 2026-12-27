@@ -933,12 +933,18 @@ class RayPPOTrainer:
         self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
 
     def _validate(self):
+        from verl.trainer.ppo.scienceworld_metrics import collect_episodes, summarize_episodes, write_episodes
+
+        if hasattr(self.val_envs, "reset_progress"):
+            self.val_envs.reset_progress(total=len(self.val_dataloader.dataset))
+
         reward_tensor_lst = []
         data_source_lst = []
         tool_calling_list = []
         traj_uid_list = []
         episode_success_list = []
         gigpo_compatible_success_rate_dict = {}
+        scienceworld_episodes = []
 
         # Lists to collect samples for the table
         sample_inputs = []
@@ -970,6 +976,9 @@ class RayPPOTrainer:
             elif "webshop" in env_name:
                 environment_indices = extract_environment_indices(test_batch)
                 environment_index_key = "goal_index"
+            elif "scienceworld" in env_name:
+                environment_indices = extract_environment_indices(test_batch)
+                environment_index_key = "task_index"
 
             batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
             non_tensor_batch_keys_to_pop = ["raw_prompt_ids", "data_source"]
@@ -1021,6 +1030,7 @@ class RayPPOTrainer:
             print('validation generation end')
             del test_batch
             test_batch = test_output_gen_batch
+            scienceworld_episodes.extend(collect_episodes(test_batch))
             # Store generated outputs
             output_ids = test_output_gen_batch.batch["responses"]
             output_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in output_ids]
@@ -1126,6 +1136,9 @@ class RayPPOTrainer:
             episode_successes[:monitor_size].mean()
         )
         metric_dict["val/evaluated_cases"] = len(episode_successes)
+        metric_dict.update(summarize_episodes(scienceworld_episodes, "val/scienceworld"))
+        write_episodes(self.config.trainer.get("scienceworld_diagnostics_path"),
+                       scienceworld_episodes, self.global_steps, "validation")
 
         metrics_path = self.config.trainer.get("validation_metrics_path")
         if metrics_path:
@@ -1826,27 +1839,29 @@ class RayPPOTrainer:
                                 self._save_checkpoint(checkpoint_slot="latest")
                             elif checkpoint_slot_mode == "best_latest":
                                 self._save_checkpoint(checkpoint_slot="latest")
-                                if current_val_metrics is None or best_metric_name not in current_val_metrics:
-                                    raise ValueError(
-                                        "best_latest checkpointing requires validation on every save step "
-                                        f"and metric {best_metric_name!r}"
-                                    )
-                                current_metric_value = float(current_val_metrics[best_metric_name])
-                                if current_metric_value > best_metric_value:
-                                    best_metric_value = current_metric_value
-                                    self._save_checkpoint(checkpoint_slot="best")
-                                    with open(best_metadata_path, "w") as f:
-                                        json.dump(
-                                            {
-                                                "global_step": self.global_steps,
-                                                "metric_name": best_metric_name,
-                                                "metric_value": best_metric_value,
-                                            },
-                                            f,
-                                            indent=2,
+                                # Save latest independently; compare best only on validated steps.
+                                if current_val_metrics is not None:
+                                    if best_metric_name not in current_val_metrics:
+                                        raise ValueError(
+                                            "best_latest validation requires "
+                                            f"metric {best_metric_name!r}"
                                         )
-                                    with open(os.path.join(self.config.trainer.default_local_dir, "best_checkpointed_iteration.txt"), "w") as f:
-                                        f.write(str(self.global_steps))
+                                    current_metric_value = float(current_val_metrics[best_metric_name])
+                                    if current_metric_value > best_metric_value:
+                                        best_metric_value = current_metric_value
+                                        self._save_checkpoint(checkpoint_slot="best")
+                                        with open(best_metadata_path, "w") as f:
+                                            json.dump(
+                                                {
+                                                    "global_step": self.global_steps,
+                                                    "metric_name": best_metric_name,
+                                                    "metric_value": best_metric_value,
+                                                },
+                                                f,
+                                                indent=2,
+                                            )
+                                        with open(os.path.join(self.config.trainer.default_local_dir, "best_checkpointed_iteration.txt"), "w") as f:
+                                            f.write(str(self.global_steps))
                             else:
                                 self._save_checkpoint()
 
@@ -1860,6 +1875,13 @@ class RayPPOTrainer:
                 # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
                 metrics.update(compute_timing_metrics(batch=batch, timing_raw=timing_raw))
+                if "scienceworld_episode_task_score" in batch.non_tensor_batch:
+                    from verl.trainer.ppo.scienceworld_metrics import collect_episodes, summarize_episodes, write_episodes
+
+                    episodes = collect_episodes(batch)
+                    metrics.update(summarize_episodes(episodes, "episode/scienceworld"))
+                    write_episodes(self.config.trainer.get("scienceworld_diagnostics_path"),
+                                   episodes, self.global_steps, "train")
                 # TODO: implement actual tflpo and theoretical tflpo
                 n_gpus = self.resource_pool_manager.get_n_gpus()
                 metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))

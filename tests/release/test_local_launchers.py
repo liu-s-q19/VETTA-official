@@ -97,6 +97,23 @@ def test_webshop_launcher_schedule_overrides(tmp_path):
     assert config.trainer.save_freq == config.trainer.test_freq == 20
 
 
+@pytest.mark.parametrize("method", [
+    "vetta", "ppo", "token_ppo", "token_ppo_shared", "token_ppo_shared_grad",
+    "turn_ppo", "turn_ppo_shared", "turn_ppo_shared_grad", "gigpo", "grpo",
+])
+def test_scienceworld_launchers_preview(tmp_path, method):
+    config = preview(tmp_path, f"scienceworld/{method}")
+    assert config.env.env_name == "scienceworld/ScienceWorldEnv"
+    assert config.env.max_steps == 100
+    assert config.data.train_batch_size * config.env.rollout.n == 128
+    assert config.trainer.total_training_steps == config.trainer.total_epochs == 250
+    assert config.data.val_batch_size == 32
+    assert config.trainer.monitor_validation_size == 128
+    assert config.env.scienceworld.validation_split == "monitor"
+    assert config.env.scienceworld.catalog_path.endswith("/scienceworld/scienceworld_tasks.json")
+    assert config.trainer.scienceworld_diagnostics_path.endswith("scienceworld_trajectories.jsonl")
+
+
 def test_multinode_preview_connects_without_local_startup_arguments(tmp_path):
     config = preview(tmp_path, "vetta", extra_env={"NNODES": "4", "NODE_RANK": "2",
                      "DISTRIBUTED_MASTER_HOSTS": "10.1.2.3,10.1.2.4", "LUBAN_AVAILBLE_PORT_0": "6387"})

@@ -272,7 +272,7 @@ class TrajectoryCollector:
                     data['tool_callings'] = tool_callings[bs]
                     # success_rate
                     for key, value in success_rate.items():
-                        data[key] = value
+                        data[key] = success[key][bs] if key.startswith("scienceworld_episode_") else value
                     data['episode_success'] = success['success_rate'][bs]
 
                     effective_batch.append(data)

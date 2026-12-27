@@ -532,6 +532,77 @@ class WebshopEnvironmentManager(EnvironmentManagerBase):
                 success['webshop_task_score (not success_rate)'].append(score_value)
                 return
 
+class ScienceWorldEnvironmentManager(EnvironmentManagerBase):
+    def __init__(self, envs, projection_f, config):
+        self.memory = SimpleMemory()
+        self.eval_progress_total = None
+        self.eval_progress_seen = set()
+        self.eval_progress_successes = 0
+        super().__init__(envs, projection_f, config)
+
+    def reset_progress(self, total=None):
+        self.eval_progress_total = total
+        self.eval_progress_seen.clear()
+        self.eval_progress_successes = 0
+
+    def _observations(self, obs, infos):
+        history = [""] * len(obs)
+        if self.config.env.history_length > 0:
+            history, _ = self.memory.fetch(self.config.env.history_length)
+        prompts = []
+        for text, info, recent in zip(obs, infos, history):
+            fields = dict(task_description=info["task_description"], observation=text,
+                          action_templates=", ".join(info["available_actions"]),
+                          objects=", ".join(info["visible_objects"]),
+                          history=f"Recent interactions: {recent}" if recent else "")
+            prompt = SCIENCEWORLD_TEMPLATE.format(**fields)
+            if len(prompt) > 12000 and recent:
+                fields["history"] = ""
+                prompt = SCIENCEWORLD_TEMPLATE.format(**fields)
+            prompts.append(prompt)
+        self.pre_text_obs = obs
+        return {"text": prompts, "image": None, "anchor": obs.copy()}
+
+    def reset(self, kwargs):
+        indices = None if kwargs is None else [int(item["task_index"]) for item in kwargs]
+        obs, infos = self.envs.reset(task_indices=indices)
+        self.memory.reset(batch_size=len(obs))
+        return self._observations(obs, infos), infos
+
+    def step(self, text_actions):
+        actions, formatted = self.projection_f(text_actions)
+        obs, rewards, dones, infos = self.envs.step(actions)
+        self.memory.store({"text_obs": [text[:2500] for text in self.pre_text_obs], "action": actions})
+        for info, valid in zip(infos, formatted):
+            info["is_action_valid"] = bool(valid and info["is_action_valid"])
+            if self.eval_progress_total is not None and info.get("termination_reason") in {"success", "failure", "timeout"}:
+                episode_key = (info.get("task_id"), info.get("variation"))
+                if episode_key not in self.eval_progress_seen:
+                    self.eval_progress_seen.add(episode_key)
+                    self.eval_progress_successes += int(bool(info.get("won")))
+                    completed = len(self.eval_progress_seen)
+                    total = self.eval_progress_total or "?"
+                    accuracy = self.eval_progress_successes / completed
+                    print(
+                        f"[ScienceWorld eval] completed={completed}/{total} "
+                        f"successes={self.eval_progress_successes} "
+                        f"success_rate={accuracy:.3%}",
+                        flush=True,
+                    )
+        return self._observations(obs, infos), to_numpy(rewards), to_numpy(dones), infos
+
+    def _process_batch(self, batch_idx, total_batch_list, total_infos, success):
+        for i in reversed(range(len(total_batch_list[batch_idx]))):
+            if total_batch_list[batch_idx][i]["active_masks"]:
+                info = total_infos[batch_idx][i]
+                success["success_rate"].append(float(info["won"]))
+                for key in ("task_score", "task_id", "variation", "reference_length"):
+                    success[f"scienceworld_episode_{key}"].append(info[key])
+                reason = {"success": 1, "failure": 2, "timeout": 3, "running": 0}[info["termination_reason"]]
+                success["scienceworld_episode_termination"].append(reason)
+                return
+
+
 class AppWorldEnvironmentManager(EnvironmentManagerBase):
     def __init__(self, envs, projection_f, config):
         self.memory = SimpleMemory()
@@ -701,6 +772,17 @@ def make_envs(config):
         import time
         time.sleep((config.data.train_batch_size * group_n + config.data.val_batch_size) * 0.1) # wait for the envs to be ready
         return envs, val_envs
+    elif "scienceworld" in config.env.env_name.lower():
+        from agent_system.environments.env_package.scienceworld.envs import build_scienceworld_envs
+        from agent_system.environments.env_package.scienceworld.projection import scienceworld_projection
+
+        train = build_scienceworld_envs(config.env.seed, config.data.train_batch_size, group_n,
+                                        config.env, "train", resources_per_worker)
+        val_split = config.env.scienceworld.get("validation_split", "test" if config.trainer.val_only else "monitor")
+        val = build_scienceworld_envs(config.env.seed + 1000, config.data.val_batch_size, 1,
+                                      config.env, val_split, resources_per_worker)
+        return (ScienceWorldEnvironmentManager(train, scienceworld_projection, config),
+                ScienceWorldEnvironmentManager(val, scienceworld_projection, config))
     elif "appworld" in config.env.env_name.lower():
         from agent_system.environments.env_package.appworld import build_appworld_envs, appworld_projection
         _envs = build_appworld_envs(dataset_name='train', seed=config.env.seed, env_num=config.data.train_batch_size, group_n=group_n, start_server_id=0, resources_per_worker=resources_per_worker)

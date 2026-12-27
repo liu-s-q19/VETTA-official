@@ -17,7 +17,7 @@ def validate_args(args):
         raise ValueError("Supported GPU counts are 2, 4, and 8 (rollout TP=2)")
     if args.nnodes <= 0:
         raise ValueError("--nnodes must be positive")
-    mini = 256 if args.dataset == "alfworld" else 64
+    mini = 64 if args.dataset == "webshop" else 256
     world_size = args.gpus * args.nnodes
     for micro in (args.actor_micro, args.critic_micro):
         if micro <= 0 or mini % world_size or (mini // world_size) % micro:
@@ -31,7 +31,7 @@ def validate_args(args):
         if tb == ckpt or tb.is_relative_to(ckpt) or ckpt.is_relative_to(tb):
             raise ValueError("TensorBoard and checkpoints must use separate directory trees")
     if args.mode == "eval" and args.val_batch is not None:
-        expected = 140 if args.dataset == "alfworld" else 100
+        expected = {"alfworld": 140, "webshop": 100, "scienceworld": 50}[args.dataset]
         if args.val_batch != expected:
             raise ValueError(f"Endpoint evaluation fixes --val-batch to {expected}")
     if args.initial_model and args.mode != "eval":
@@ -56,6 +56,10 @@ def build_config(args):
     config.data.val_files = str(args.data.resolve() / f"{split}.parquet")
     config.trainer.experiment_name = args.name
     config.trainer.validation_metrics_path = str(args.output.resolve() / "validation.jsonl")
+    if args.dataset == "scienceworld":
+        config.env.scienceworld.catalog_path = str(args.data.resolve() / "scienceworld_tasks.json")
+        config.env.scienceworld.validation_split = split
+        config.trainer.scienceworld_diagnostics_path = str(args.output.resolve() / "scienceworld_trajectories.jsonl")
     config.trainer.default_local_dir = str(args.checkpoints.resolve())
     config.trainer.n_gpus_per_node = args.gpus
     config.trainer.nnodes = args.nnodes
@@ -142,7 +146,7 @@ def build_config(args):
         if args.initial_model:
             config.trainer.resume_mode = "disable"
         config.trainer.test_freq = config.trainer.save_freq = -1
-        config.data.val_batch_size = 140 if args.dataset == "alfworld" else 100
+        config.data.val_batch_size = {"alfworld": 140, "webshop": 100, "scienceworld": 50}[args.dataset]
         config.actor_rollout_ref.rollout.seed = args.decode_seed
         config.trainer.monitor_validation_size = 140 if args.dataset == "alfworld" else 500
     if args.steps is not None:
@@ -178,7 +182,8 @@ def build_config(args):
     env_vars["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
     for name, value in os.environ.items():
         if name.startswith(("NCCL_", "TORCH_NCCL_", "VLLM_")) or name in (
-            "ALFWORLD_DATA", "JAVA_HOME", "JAVA_LD_LIBRARY_PATH", "TORCH_DISTRIBUTED_DEBUG",
+            "ALFWORLD_DATA", "JAVA_HOME", "JAVA_LD_LIBRARY_PATH", "JAVA_TOOL_OPTIONS", "SCIENCEWORLD_PYTHON_PATH",
+            "TORCH_DISTRIBUTED_DEBUG",
             "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
             "VETTA_TORCH_PORT_RANGE",
         ):
@@ -240,9 +245,9 @@ def validate_resolved_config(config):
             and not config.trainer.get("val_only", False)):
         save_freq = int(config.trainer.save_freq)
         test_freq = int(config.trainer.test_freq)
-        if save_freq <= 0 or test_freq <= 0 or save_freq % test_freq != 0:
+        if save_freq <= 0 or test_freq <= 0 or max(save_freq, test_freq) % min(save_freq, test_freq) != 0:
             raise ValueError(
-                "best_latest requires positive validation/save frequencies, with test_freq dividing save_freq"
+                "best_latest requires positive validation/save frequencies, with validation/save frequencies dividing one another"
             )
 
 
@@ -259,13 +264,29 @@ def validate_inputs(args, config):
     elif (model_config.get("model_type") != "qwen2" or model_config.get("num_hidden_layers") != 28
           or model_config.get("hidden_size") != 1536):
         raise ValueError("These release profiles target Qwen2.5-1.5B-Instruct (28 text layers)")
-    if args.mode == "eval":
-        key = "game_index" if args.dataset == "alfworld" else "goal_index"
-        expected = 140 if args.dataset == "alfworld" else 500
+    if args.mode == "eval" or args.dataset == "scienceworld":
+        key = {"alfworld": "game_index", "webshop": "goal_index", "scienceworld": "task_index"}[args.dataset]
+        expected = 140 if args.dataset == "alfworld" else (500 if args.mode == "eval" else 128)
         records = pq.read_table(config.data.val_files).to_pylist()
         indices = [record.get("env_kwargs", {}).get(key) for record in records]
         if indices != list(range(expected)):
             raise ValueError(f"Evaluation manifest must be exactly ordered {key}=0..{expected - 1}")
+    if args.dataset == "scienceworld":
+        from agent_system.environments.env_package.scienceworld.catalog import load_catalog
+
+        catalog_path = Path(config.env.scienceworld.catalog_path)
+        catalog = load_catalog(catalog_path)
+        split = "test" if args.mode == "eval" else "monitor"
+        if config.env.scienceworld.validation_split != split:
+            raise ValueError("ScienceWorld validation split must match the selected manifest")
+        if len(catalog[split]) != expected or len(catalog["train"]) < config.data.train_batch_size:
+            raise ValueError("ScienceWorld catalog size disagrees with the configured task manifest")
+        manifest = json.loads((args.data / "manifest.json").read_text())
+        if manifest["scienceworld_catalog"]["sha256"] != file_sha256(catalog_path):
+            raise ValueError("ScienceWorld task catalog checksum differs from the manifest")
+        for fold, path in (("train", Path(config.data.train_files)), (split, Path(config.data.val_files))):
+            if manifest["files"][fold]["sha256"] != file_sha256(path):
+                raise ValueError(f"ScienceWorld {fold} parquet checksum differs from the manifest")
     if args.resume is not None:
         if not (args.resume / "actor").is_dir():
             raise FileNotFoundError(args.resume / "actor")
@@ -314,7 +335,7 @@ def recover_turn_ppo_cost_latest(checkpoints):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("dataset", choices=["alfworld", "webshop"])
+    p.add_argument("dataset", choices=["alfworld", "webshop", "scienceworld"])
     p.add_argument("mode", choices=["config", "smoke", "train", "eval"])
     p.add_argument("--method", choices=["vetta", "ppo", "token_ppo", "token_ppo_shared", "token_ppo_shared_grad", "turn_ppo", "turn_ppo_shared", "turn_ppo_shared_grad", "turn_ppo_cost", "gigpo", "grpo"], default="vetta")
     p.add_argument("--model", type=Path, required=True)
@@ -378,6 +399,12 @@ def main():
     for name, filename in {"model_config": args.model / "config.json", "train_data": Path(config.data.train_files),
                            "validation_data": Path(config.data.val_files)}.items():
         inputs[name] = {"path": str(filename.resolve()), "sha256": file_sha256(filename)}
+    if args.dataset == "scienceworld":
+        catalog_path = Path(config.env.scienceworld.catalog_path)
+        inputs["scienceworld_catalog"] = {"path": str(catalog_path), "sha256": file_sha256(catalog_path)}
+        references = catalog_path.with_name("reference_lengths.json")
+        if references.is_file():
+            inputs["scienceworld_reference_lengths"] = {"path": str(references), "sha256": file_sha256(references)}
     if args.resume is not None:
         actor_files = sorted(path for path in (args.resume / "actor").rglob("*") if path.is_file()
                              and (path.name.startswith("model_world_size_") or path.name.endswith(".safetensors")))

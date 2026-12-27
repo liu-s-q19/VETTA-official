@@ -56,6 +56,29 @@ def test_summary_sample_standard_deviation(tmp_path):
     assert result["sample_std"] == pytest.approx(0.02)
 
 
+def test_scienceworld_summary_checks_endpoint_catalog_and_score(tmp_path):
+    runs = make_runs(tmp_path)
+    for path in runs:
+        launch = json.loads((path / "launch.json").read_text())
+        launch["dataset"] = "scienceworld"
+        (path / "launch.json").write_text(json.dumps(launch))
+        validation = json.loads((path / "validation.jsonl").read_text())
+        validation["step"] = 250
+        validation["metrics"]["val/scienceworld/task_score"] = 0.8
+        (path / "validation.jsonl").write_text(json.dumps(validation) + "\n")
+        inputs = json.loads((path / "inputs.json").read_text())
+        inputs["scienceworld_catalog"] = {"sha256": "catalog"}
+        inputs["scienceworld_reference_lengths"] = {"sha256": "reference"}
+        (path / "inputs.json").write_text(json.dumps(inputs))
+    summary = load("summarize_eval").summarize(runs)
+    assert summary["checkpoint_step"] == 250
+    assert summary["metrics"]["val/scienceworld/task_score"]["mean"] == pytest.approx(0.8)
+    inputs["scienceworld_catalog"]["sha256"] = "different"
+    (runs[-1] / "inputs.json").write_text(json.dumps(inputs))
+    with pytest.raises(ValueError, match="same task catalog"):
+        load("summarize_eval").summarize(runs)
+
+
 @pytest.mark.parametrize("file,field,value", [("exit.json", "returncode", 1), ("launch.json", "mode", "smoke"),
                                              ("launch.json", "decode_seed", 0), ("validation.jsonl", "step", 145)])
 def test_summary_rejects_invalid_results(tmp_path, file, field, value):

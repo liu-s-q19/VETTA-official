@@ -42,14 +42,15 @@ def test_best_observed_scientific_profiles(dataset, alpha, mini, horizon):
     assert config.trainer.checkpoint_slot_mode == "best_latest"
 
 
-@pytest.mark.parametrize("dataset,count,key", [("alfworld", 140, "game_index"), ("webshop", 500, "goal_index")])
+@pytest.mark.parametrize("dataset,count,key", [("alfworld", 140, "game_index"), ("webshop", 500, "goal_index"),
+                                               ("scienceworld", 500, "task_index")])
 def test_endpoint_tasks_are_indexed_once(dataset, count, key):
     records = list(data.rows(dataset, "test", count))
     assert [row["env_kwargs"][key] for row in records] == list(range(count))
     assert all("env_kwargs" not in row for row in data.rows(dataset, "train", 128))
 
 
-@pytest.mark.parametrize("dataset,batch", [("alfworld", 140), ("webshop", 100)])
+@pytest.mark.parametrize("dataset,batch", [("alfworld", 140), ("webshop", 100), ("scienceworld", 50)])
 @pytest.mark.parametrize("seed", [123, 456, 789])
 def test_evaluation_is_actor_only_with_explicit_decode_seed(dataset, batch, seed):
     config = runner.build_config(args(dataset, "eval", "--resume", "/tmp/checkpoints/latest", "--decode-seed", str(seed)))
@@ -58,6 +59,8 @@ def test_evaluation_is_actor_only_with_explicit_decode_seed(dataset, batch, seed
     assert config.algorithm.adv_estimator == "gigpo"
     assert config.actor_rollout_ref.rollout.seed == seed and config.env.seed == 0
     assert config.data.val_batch_size == batch
+    if dataset == "scienceworld":
+        assert config.env.scienceworld.validation_split == "test"
     assert config.trainer.del_local_ckpt_after_load is False
 
 
@@ -77,7 +80,7 @@ def test_best_checkpoint_requires_validation_at_each_save():
     config = runner.build_config(args("alfworld", "train"))
     config.trainer.save_freq = 20
     config.trainer.test_freq = 15
-    with pytest.raises(ValueError, match="test_freq dividing save_freq"):
+    with pytest.raises(ValueError, match="frequencies dividing one another"):
         runner.validate_resolved_config(config)
 
 
@@ -176,3 +179,11 @@ def test_archive_excludes_history_artifacts_and_is_deterministic(tmp_path):
     second = packager.package(root, tmp_path / "second.zip")
     assert first["sha256"] == second["sha256"]
     assert first["files"].keys() == {"README.md"}
+
+
+@pytest.mark.parametrize("save_freq,test_freq", [(2, 10), (10, 2), (10, 10)])
+def test_best_latest_allows_aligned_save_and_validation_intervals(save_freq, test_freq):
+    config = runner.build_config(args("scienceworld", "train"))
+    config.trainer.save_freq = save_freq
+    config.trainer.test_freq = test_freq
+    runner.validate_resolved_config(config)
